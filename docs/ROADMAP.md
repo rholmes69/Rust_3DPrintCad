@@ -1,0 +1,92 @@
+# TinkerRust 3D: 10 proposed enhancements
+
+Ordered roughly by value for 3D-printing users, and by how much they build on what already exists.
+
+## 1. Multi-view picture → components (1–9 views)
+
+Today the Copilot can read attached pictures and build from one combined description. This turns that into a
+dedicated workflow for reverse-engineering real parts.
+
+- **Views:** a dialog that takes 1–9 images, each tagged Front / Back / Left / Right / Top / Bottom / Iso /
+  Detail. Each image is shown as a backdrop plane in the viewport so you can trace or check against it.
+- **Scale:** an optional known measurement ("this edge is 42 mm") or a ruler/coin in the photo.
+- **Separate model per step:** pick, from OpenRouter or local Ollama:
+  - a vision model to read the views
+  - a planner model to produce a component list (parts, primitives, dimensions, holes)
+  - a builder model to emit the commands
+- **Review:** the component list appears as an editable table before anything is built. Each component becomes
+  its own named group, so parts can be adjusted or printed separately.
+- **Builds on:** `llm::describe`, picture attachments, `copilot::apply`, and the `ChatReq.images` list.
+
+## 2. "Check & fix" agent loop
+
+After an AI build, run geometry checks:
+
+- floating parts
+- holes that don't cut all the way through
+- holes left ungrouped
+- coincident duplicates
+- walls thinner than the nozzle (for example 1.2 mm)
+- overhangs steeper than 45°
+
+The findings and bounding boxes go back to the model, which sends fixes, for up to 2 rounds. All of it stays one
+undo step. Rust Blender's reviewer stage is the reference.
+
+## 3. Text, SVG and sketch shapes
+
+- **Text shape:** TTF/OTF outlines via `ttf-parser`, triangulated and extruded, with font, size and depth.
+  This is one of TinkerCad's most-used shapes (name tags, signs).
+- **SVG import:** extrude logos and paths.
+- **Sketch tool:** draw a closed polygon or spline on the workplane, then extrude or revolve it.
+
+## 4. Parametric shape generators (and AI-written ones)
+
+- **Built-in generators:** gear (module, teeth), threaded rod and nut (metric pitch), spring, hinge, box with
+  snap lid, honeycomb panel, rounded box (fillet radius), countersunk screw hole.
+- **Scripted generators:** let the AI write small sandboxed scripts (for example with Rhai) that output shapes.
+  "Make a 30-tooth gear with a 5 mm D-shaft hole" then becomes exact geometry instead of an approximation.
+
+## 5. Printability toolkit
+
+- Wall-thickness heat map and overhang highlighting in the viewport.
+- Manifold check and repair: weld vertices and remove T-junctions from the CSG output.
+- Printer bed presets (Prusa MK4, Bambu X1/A1, Ender 3 and others) with an out-of-bounds warning.
+- Auto-orient for the fewest supports.
+- Split a part for printing.
+- **3MF export** with per-part colours, so multicolour groups go straight to a multi-material slicer.
+
+## 6. TinkerCad workflow tools: workplane and ruler
+
+- **Workplane tool:** drop the workplane onto any face to build on slanted surfaces.
+- **Ruler:** place it to see and type exact distances between shapes.
+- **Smart snap:** to faces, edges and centres.
+- **Align tool:** clickable dots like TinkerCad's, plus "distribute evenly".
+
+## 7. MCP server for external AI agents
+
+Run a local Model Context Protocol server on 127.0.0.1 with these tools: `run_commands`, `get_scene`,
+`check_scene`, `ask_copilot`, `render_image`, `export_stl`. Claude Desktop, Claude Code, Cursor and VS Code
+agents could then design in the live app. Every call shows in the Copilot chat and is one undo step. This reuses
+the same JSON command language.
+
+## 8. Smarter model routing and cost control
+
+- **Two-stage routing:** a small decision model (for example `tev1`, which is already installed here) handles quick
+  edits in under a second and hands large builds to the builder model.
+- **Cost display:** a token and dollar estimate before and after each OpenRouter request, with a monthly budget cap.
+- **Model benchmark panel:** runs a fixed set of design prompts on chosen models and scores them by whether the
+  checks pass, plus speed and cost. This helps you pick the best model for your hardware or budget.
+
+## 9. Voice Copilot
+
+Push-to-talk (or hands-free) with local Whisper speech-to-text, fixes for common 3D-term mishearings ("queue" to
+"cube"), and spoken confirmations ("Added a 5 mm hole"). This is useful when your hands are busy measuring a real
+part.
+
+## 10. Design history, library and sharing
+
+- Named versions and a visual undo-history timeline (thumbnails).
+- Autosave with crash recovery.
+- A personal part library (save a group as a reusable component; drag it into any design).
+- Starter templates (keychain, phone stand, cable clip, box with lid).
+- One-click export of a share bundle: `.trd`, STL/3MF and a rendered PNG preview.

@@ -1,0 +1,538 @@
+//! Background worker that talks to language models: local Ollama, or cloud models
+//! through OpenRouter. Replies are streamed and parsed incrementally so the app can
+//! apply each command the moment it has been generated.
+
+use crate::copilot::{self, Command, StreamParser};
+use crate::openrouter as orr;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+/// Builder models, best first (good JSON / spatial reasoning at workstation sizes).
+pub const PREFERRED_MODELS: &[&str] = &[
+    "qwen3:8b", "qwen3:14b", "qwen3", "qwen2.5:7b", "qwen2.5", "qwen3:4b", "llama3.1:8b", "llama3.1",
+    "mistral-nemo", "gemma3", "llama3.2", "phi4", "mistral",
+];
+pub const RECOMMENDED_MODEL: &str = "qwen3:8b";
+/// Vision models, best first.
+pub const VISION_MODELS: &[&str] = &["qwen2.5vl", "qwen3-vl", "gemma3", "llama3.2-vision", "minicpm-v", "llava-llama3", "llava", "moondream"];
+pub const RECOMMENDED_VISION: &str = "qwen2.5vl:7b";
+/// Give up only if the server sends nothing at all for this long.
+const STALL_SECS: u64 = 300;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatMsg {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalModel {
+    pub name: String,
+    pub vision: bool,
+    /// Can't build (e.g. decision-only or embedding models).
+    pub builder: bool,
+    pub params: String,
+}
+
+pub struct ChatReq {
+    pub model: String,
+    pub vision_model: Option<String>,
+    pub history: Vec<ChatMsg>,
+    pub scene: String,
+    pub prompt: String,
+    /// Base64 PNG pictures to read first with the vision model.
+    pub images: Vec<String>,
+    /// Smaller local model to retry with if `model` doesn't fit in memory.
+    pub fallback: Option<String>,
+}
+
+pub enum Request {
+    ListLocal,
+    ListRemote,
+    CheckKey,
+    Chat(ChatReq),
+}
+
+#[derive(Debug)]
+pub enum Event {
+    LocalModels(Result<Vec<LocalModel>, String>),
+    RemoteModels(Result<Vec<orr::ModelInfo>, String>),
+    KeyStatus(Result<String, String>),
+    /// Progress note shown in the chat ("Reading the picture with ...").
+    Status(String),
+    Described { model: String, text: String, secs: f32 },
+    /// Reply text so far plus commands completed since the last delta.
+    Delta { reply: String, commands: Vec<Command> },
+    /// End of the answer; `commands` are any not already sent in a delta.
+    /// `model` is the one that actually answered (may be the fallback).
+    Done { model: String, reply: String, commands: Vec<Command>, secs: f32 },
+    Error(String),
+}
+
+pub struct Client {
+    tx: Sender<Request>,
+    pub rx: Receiver<Event>,
+    pub cancel: Arc<AtomicBool>,
+    pub host: Arc<RwLock<String>>,
+}
+
+impl Client {
+    pub fn new(host: String, repaint: impl Fn() + Send + 'static) -> Self {
+        let (tx, req_rx) = channel::<Request>();
+        let (ev_tx, rx) = channel::<Event>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let host = Arc::new(RwLock::new(host));
+        let (cancel2, host2) = (cancel.clone(), host.clone());
+        std::thread::Builder::new()
+            .name("copilot-llm".into())
+            .spawn(move || {
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .timeout_connect(Some(Duration::from_secs(4)))
+                    .timeout_per_read(Some(Duration::from_secs(STALL_SECS)))
+                    .http_status_as_error(false)
+                    .build()
+                    .into();
+                for req in req_rx {
+                    let host = host2.read().map(|h| h.trim_end_matches('/').to_string()).unwrap_or_default();
+                    let ev = match req {
+                        Request::ListLocal => Event::LocalModels(list_local(&agent, &host)),
+                        Request::ListRemote => Event::RemoteModels(orr::list_models(&agent)),
+                        Request::CheckKey => Event::KeyStatus(orr::check_key(&agent)),
+                        Request::Chat(r) => {
+                            cancel2.store(false, Ordering::Relaxed);
+                            run_chat(&agent, &host, r, &ev_tx, &repaint, &cancel2)
+                        }
+                    };
+                    let _ = ev_tx.send(ev);
+                    repaint();
+                }
+            })
+            .expect("spawn copilot thread");
+        Self { tx, rx, cancel, host }
+    }
+
+    pub fn send(&self, r: Request) {
+        let _ = self.tx.send(r);
+    }
+
+    pub fn set_host(&self, h: &str) {
+        if let Ok(mut g) = self.host.write() {
+            *g = h.trim().to_string();
+        }
+    }
+}
+
+fn is_memory_error(e: &str) -> bool {
+    let l = e.to_lowercase();
+    l.contains("failed to allocate")
+        || l.contains("unable to allocate")
+        || l.contains("out of memory")
+        || l.contains("process has terminated")
+        || l.contains("forcibly closed")
+        || l.contains("connection reset")
+}
+
+fn friendly_error(e: &str, model: &str) -> String {
+    let l = e.to_lowercase();
+    if is_memory_error(e) {
+        format!("Ollama couldn't run {model}; the computer probably doesn't have enough free memory for it. Close some programs or pick a smaller model such as qwen3:4b in Copilot settings. ({e})")
+    } else if l.contains("timeout") || l.contains("timed out") {
+        format!("Ollama stopped responding while running {model}. The model may not fit in GPU memory; try a smaller one such as qwen3:4b. ({e})")
+    } else if l.contains("connect") || l.contains("refused") {
+        format!("Can't reach Ollama. Start the Ollama app or run `ollama serve`. ({e})")
+    } else if l.contains("not found") {
+        format!("Ollama doesn't have {model}. Install it with `ollama pull {model}`. ({e})")
+    } else {
+        e.to_string()
+    }
+}
+
+fn list_local(agent: &ureq::Agent, host: &str) -> Result<Vec<LocalModel>, String> {
+    let mut resp = agent
+        .get(&format!("{host}/api/tags"))
+        .call()
+        .map_err(|e| format!("Ollama not reachable at {host} ({e}). Is Ollama running?"))?;
+    let v: Value = resp.body_mut().read_json().map_err(|e| e.to_string())?;
+    Ok(v["models"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| {
+                    let name = m["name"].as_str()?.to_string();
+                    let caps: Vec<&str> = m["capabilities"].as_array().map(|c| c.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+                    let vision = caps.contains(&"vision") || VISION_MODELS.iter().any(|v| name.starts_with(v) && *v != "gemma3");
+                    let builder = if caps.is_empty() {
+                        !name.contains("embed")
+                    } else {
+                        caps.contains(&"completion")
+                    };
+                    Some(LocalModel { name, vision, builder, params: m["details"]["parameter_size"].as_str().unwrap_or("").to_string() })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Best installed builder model.
+pub fn pick_builder(models: &[LocalModel]) -> Option<String> {
+    let usable: Vec<&LocalModel> = models.iter().filter(|m| m.builder).collect();
+    for pref in PREFERRED_MODELS {
+        if let Some(m) = usable.iter().find(|m| m.name == *pref || m.name.starts_with(&format!("{pref}:")) || (pref.contains(':') && m.name.starts_with(pref))) {
+            return Some(m.name.clone());
+        }
+    }
+    usable.iter().find(|m| !m.vision).or(usable.first()).map(|m| m.name.clone())
+}
+
+/// Billions of parameters from Ollama's "8.2B" style label.
+fn param_billions(m: &LocalModel) -> Option<f32> {
+    let p = m.params.trim().to_uppercase();
+    if let Some(b) = p.strip_suffix('B') {
+        b.parse().ok()
+    } else {
+        p.strip_suffix('M').and_then(|x| x.parse::<f32>().ok()).map(|x| x / 1000.0)
+    }
+}
+
+/// The best installed builder that is clearly smaller than `model` (low-memory retry).
+pub fn pick_smaller(models: &[LocalModel], model: &str) -> Option<String> {
+    let cur = models.iter().find(|m| m.name == model).and_then(param_billions)?;
+    let smaller: Vec<LocalModel> = models
+        .iter()
+        .filter(|m| param_billions(m).is_some_and(|b| b < cur * 0.8))
+        .cloned()
+        .collect();
+    pick_builder(&smaller)
+}
+
+/// Best installed vision model.
+pub fn pick_vision(models: &[LocalModel]) -> Option<String> {
+    for pref in VISION_MODELS {
+        if let Some(m) = models.iter().find(|m| m.vision && (m.name == *pref || m.name.starts_with(&format!("{pref}:")))) {
+            return Some(m.name.clone());
+        }
+    }
+    models.iter().find(|m| m.vision).map(|m| m.name.clone())
+}
+
+const DESCRIBE_PROMPT: &str = "You are helping rebuild what is shown as a 3D-printable model made of simple solid \
+shapes (box, cylinder, sphere, cone, pyramid, roof/triangular prism, wedge, half sphere, torus, tube, polygon prism, \
+star) combined with holes (cut-outs). List the parts (at most 20). For each give: a name, the shape that approximates \
+it, its approximate size in millimetres (width x depth x height; pick a sensible real-world scale), its position \
+relative to the object's base centre (x = right, y = away from the viewer, z = up), its colour, and whether it is a \
+hole or cut-out. Be concrete and brief; no introduction.";
+
+fn strip_think(s: &str) -> String {
+    match s.find("</think>") {
+        Some(i) => s[i + 8..].trim().to_string(),
+        None => s.trim().to_string(),
+    }
+}
+
+fn describe(agent: &ureq::Agent, host: &str, model: &str, images: &[String], request: &str) -> Result<String, String> {
+    let mut prompt = DESCRIBE_PROMPT.to_string();
+    if images.len() > 1 {
+        prompt += &format!(" There are {} pictures: they show the SAME object from different views (e.g. front, side, top); combine them into one consistent description.", images.len());
+    }
+    if !request.trim().is_empty() {
+        prompt += &format!("\nThe user wants: {request}");
+    }
+    let text = if orr::is_remote(model) {
+        orr::complete(agent, model, &[orr::image_message(&prompt, images)], &orr::Opts { temperature: 0.2, json: false })?
+    } else {
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt, "images": images}],
+            "stream": false,
+            "keep_alive": "30m",
+            "options": {"temperature": 0.2, "num_ctx": 8192}
+        });
+        let mut resp = agent.post(&format!("{host}/api/chat")).send_json(&body).map_err(|e| friendly_error(&e.to_string(), model))?;
+        let v: Value = resp.body_mut().read_json().map_err(|e| format!("bad response from {model}: {e}"))?;
+        if let Some(e) = v["error"].as_str() {
+            return Err(friendly_error(e, model));
+        }
+        v["message"]["content"].as_str().unwrap_or("").to_string()
+    };
+    let text = strip_think(&text);
+    if text.is_empty() {
+        return Err(format!("{model} returned an empty description"));
+    }
+    Ok(text)
+}
+
+fn run_chat(agent: &ureq::Agent, host: &str, r: ChatReq, tx: &Sender<Event>, repaint: &dyn Fn(), cancel: &AtomicBool) -> Event {
+    let t0 = Instant::now();
+    let mut prompt = r.prompt.clone();
+    if !r.images.is_empty() {
+        let Some(vm) = r.vision_model.clone() else {
+            return Event::Error(format!(
+                "Reading pictures needs a vision model. Install one with `ollama pull {RECOMMENDED_VISION}`, or pick a cloud model with 👁 in Copilot settings."
+            ));
+        };
+        let _ = tx.send(Event::Status(format!("Reading {} with {vm}…", if r.images.len() == 1 { "the picture".to_string() } else { format!("{} pictures", r.images.len()) })));
+        repaint();
+        match describe(agent, host, &vm, &r.images, &r.prompt) {
+            Ok(text) => {
+                let _ = tx.send(Event::Described { model: vm, text: text.clone(), secs: t0.elapsed().as_secs_f32() });
+                repaint();
+                let ask = if r.prompt.trim().is_empty() { "Recreate the object shown in the picture(s)." } else { r.prompt.as_str() };
+                prompt = format!("{ask}\n\nA vision model described the attached picture(s) as follows. Build it from this:\n{text}");
+            }
+            Err(e) => return Event::Error(e),
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Event::Error("cancelled".into());
+        }
+    }
+    let mut model = r.model.clone();
+    let mut fallback = r.fallback.clone().filter(|f| *f != model && !orr::is_remote(&model));
+    loop {
+        let _ = tx.send(Event::Status(format!("Thinking with {}…", display_model(&model))));
+        repaint();
+        let mut streamed = false;
+        match chat(agent, host, &model, &r.history, &r.scene, &prompt, tx, repaint, cancel, &mut streamed) {
+            Ok((reply, commands)) => return Event::Done { model, reply, commands, secs: t0.elapsed().as_secs_f32() },
+            Err(e) if orr::is_remote(&model) || e == "cancelled" => return Event::Error(e),
+            // the model didn't fit in memory before producing anything: try the smaller one
+            Err(e) if is_memory_error(&e) && !streamed && fallback.is_some() => {
+                let next = fallback.take().unwrap_or_default();
+                let _ = tx.send(Event::Status(format!("Not enough memory for {model}; switching to {next}…")));
+                repaint();
+                model = next;
+            }
+            Err(e) => return Event::Error(friendly_error(&e, &model)),
+        }
+    }
+}
+
+pub fn display_model(m: &str) -> String {
+    if orr::is_remote(m) {
+        format!("☁ {}", orr::model_id(m))
+    } else {
+        m.to_string()
+    }
+}
+
+fn build_messages(history: &[ChatMsg], scene: &str, prompt: &str, remote: bool) -> Vec<Value> {
+    let mut sys = copilot::system_prompt(scene);
+    if remote {
+        sys += &format!(
+            "\n\nAnswer with ONE JSON object only, no prose around it. Each command follows this JSON schema: {}",
+            copilot::command_schema()["properties"]["commands"]["items"]
+        );
+    }
+    let mut messages = vec![
+        json!({"role": "system", "content": sys}),
+        json!({"role": "user", "content": copilot::EXAMPLE_REQUEST}),
+        json!({"role": "assistant", "content": copilot::EXAMPLE_ANSWER}),
+    ];
+    // newest turns first, within a character budget (keeps prompts fast on local GPUs)
+    let mut budget = 6000usize;
+    let mut recent = vec![];
+    for m in history.iter().rev().take(8) {
+        let c: String = m.content.chars().take(1500).collect();
+        if c.len() > budget {
+            break;
+        }
+        budget -= c.len();
+        recent.push(json!({"role": m.role, "content": c}));
+    }
+    messages.extend(recent.into_iter().rev());
+    messages.push(json!({"role": "user", "content": prompt}));
+    messages
+}
+
+/// Stream a builder answer, sending deltas as commands complete.
+#[allow(clippy::too_many_arguments)]
+fn chat(
+    agent: &ureq::Agent,
+    host: &str,
+    model: &str,
+    history: &[ChatMsg],
+    scene: &str,
+    prompt: &str,
+    tx: &Sender<Event>,
+    repaint: &dyn Fn(),
+    cancel: &AtomicBool,
+    streamed: &mut bool,
+) -> Result<(String, Vec<Command>), String> {
+    let remote = orr::is_remote(model);
+    let messages = build_messages(history, scene, prompt, remote);
+    let mut parser = StreamParser::default();
+    let mut sent = 0usize;
+    let mut last_reply_len = 0usize;
+    let mut on_chunk = |chunk: &str| {
+        *streamed = true;
+        let new_cmds = parser.push(chunk);
+        let reply = parser.reply_so_far();
+        if !new_cmds.is_empty() || reply.len() != last_reply_len {
+            last_reply_len = reply.len();
+            sent += new_cmds.len();
+            let _ = tx.send(Event::Delta { reply, commands: new_cmds });
+            repaint();
+        }
+    };
+
+    let raw = if remote {
+        let o = orr::Opts { temperature: 0.15, json: true };
+        orr::stream(agent, model, &messages, &o, cancel, &mut on_chunk)?
+    } else {
+        stream_ollama(agent, host, model, &messages, cancel, &mut on_chunk)?
+    };
+    match copilot::parse_ai_content(&raw) {
+        Ok((reply, cmds)) => Ok((reply, cmds.into_iter().skip(sent).collect())),
+        Err(_) if sent > 0 => Ok((parser.reply_so_far(), vec![])),
+        // a model that answered in plain words: show them
+        Err(_) if !raw.trim().is_empty() && !raw.contains('{') => Ok((strip_think(&raw), vec![])),
+        Err(e) => Err(e),
+    }
+}
+
+fn stream_ollama(
+    agent: &ureq::Agent,
+    host: &str,
+    model: &str,
+    messages: &[Value],
+    cancel: &AtomicBool,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    use std::io::BufRead;
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "format": copilot::command_schema(),
+        "think": false,
+        "keep_alive": "30m",
+        "options": {"temperature": 0.15, "num_ctx": 8192}
+    });
+    for attempt in 0..2 {
+        let resp = agent.post(&format!("{host}/api/chat")).send_json(&body).map_err(|e| format!("Ollama request failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let mut resp = resp;
+            let v: Value = resp.body_mut().read_json().unwrap_or_default();
+            let err = v["error"].as_str().unwrap_or("unknown error").to_string();
+            // older Ollama versions (and some models) reject the "think" flag
+            if attempt == 0 && err.contains("think") {
+                body.as_object_mut().unwrap().remove("think");
+                continue;
+            }
+            return Err(format!("Ollama error ({status}): {err}"));
+        }
+        let reader = std::io::BufReader::new(resp.into_body().into_with_config().limit(64 * 1024 * 1024).reader());
+        let mut all = String::new();
+        for line in reader.lines() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            let line = line.map_err(|e| e.to_string())?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(&line).map_err(|e| format!("bad stream line: {e}"))?;
+            if let Some(e) = v["error"].as_str() {
+                return Err(format!("Ollama error: {e}"));
+            }
+            let chunk = v["message"]["content"].as_str().unwrap_or("");
+            if !chunk.is_empty() {
+                all.push_str(chunk);
+                on_chunk(chunk);
+            }
+            if v["done"].as_bool() == Some(true) {
+                break;
+            }
+        }
+        return Ok(all);
+    }
+    Err("Ollama request failed".into())
+}
+
+/// Downscale (max 1024 px) and re-encode a picture for a vision model; returns base64 PNG.
+pub fn prepare_image(bytes: &[u8]) -> Result<(String, image::RgbaImage), String> {
+    use base64::Engine;
+    let img = image::load_from_memory(bytes).map_err(|e| format!("can't read the picture: {e}"))?;
+    let (w, h) = (img.width(), img.height());
+    let s = (1024.0 / w.max(h) as f32).min(1.0);
+    let img = if s < 1.0 {
+        img.resize(((w as f32 * s) as u32).max(1), ((h as f32 * s) as u32).max(1), image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let mut png = Vec::new();
+    rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok((base64::engine::general_purpose::STANDARD.encode(png), rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lm(name: &str, vision: bool, builder: bool) -> LocalModel {
+        LocalModel { name: name.into(), vision, builder, params: String::new() }
+    }
+
+    #[test]
+    fn picks_models() {
+        let ms = vec![lm("tev1:latest", false, false), lm("llama3.2:latest", false, true), lm("qwen3:8b", false, true), lm("llama3.2-vision:latest", true, true)];
+        assert_eq!(pick_builder(&ms).as_deref(), Some("qwen3:8b"));
+        assert_eq!(pick_vision(&ms).as_deref(), Some("llama3.2-vision:latest"));
+        assert_eq!(pick_builder(&[lm("tev1", false, false)]), None);
+        let sized = |n: &str, p: &str| LocalModel { name: n.into(), vision: false, builder: true, params: p.into() };
+        let ms = vec![sized("qwen3:8b", "8.2B"), sized("qwen3:4b", "4.0B"), sized("llama3.2:latest", "3.2B")];
+        assert_eq!(pick_smaller(&ms, "qwen3:8b").as_deref(), Some("qwen3:4b"));
+        assert_eq!(pick_smaller(&ms, "llama3.2:latest"), None);
+    }
+
+    #[test]
+    fn image_is_downscaled_png() {
+        let img = image::RgbaImage::from_pixel(2048, 1024, image::Rgba([200, 10, 10, 255]));
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        let (b64, small) = prepare_image(&bytes).unwrap();
+        assert_eq!((small.width(), small.height()), (1024, 512));
+        assert!(b64.starts_with("iVBOR"));
+    }
+
+    /// Talks to a real local Ollama: `cargo test live_ollama -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_ollama_builds_a_plate() {
+        use crate::scene::Document;
+        let host = "http://127.0.0.1:11434".to_string();
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let models = list_local(&agent, &host).expect("ollama running");
+        let model = std::env::var("TR_TEST_MODEL").ok().or_else(|| pick_builder(&models)).expect("a builder model");
+        let (tx, rx) = channel();
+        let t = Instant::now();
+        let req = ChatReq {
+            model: model.clone(),
+            vision_model: None,
+            history: vec![],
+            scene: "(empty workplane)".into(),
+            prompt: "a 60 x 30 mm red name tag 3 mm thick with a 5 mm keyring hole near the left end".into(),
+            images: vec![],
+            fallback: pick_smaller(&models, &model),
+        };
+        let ev = run_chat(&agent, &host, req, &tx, &|| {}, &AtomicBool::new(false));
+        let mut cmds: Vec<Command> = rx.try_iter().filter_map(|e| if let Event::Delta { commands, .. } = e { Some(commands) } else { None }).flatten().collect();
+        let Event::Done { reply, commands, model, .. } = ev else { panic!("{ev:?}") };
+        cmds.extend(commands);
+        println!("{model} in {:.1}s: {reply}", t.elapsed().as_secs_f32());
+        let mut doc = Document::default();
+        let (mut sel, mut last) = (vec![], vec![]);
+        for c in &cmds {
+            println!("  {} -> {:?}", serde_json::to_string(c).unwrap(), copilot::apply(&mut doc, &mut sel, &mut last, c).map(|r| r.0));
+        }
+        for s in &doc.shapes {
+            let v = s.mesh().transformed(s.matrix()).volume();
+            println!("  result \"{}\": size {:?}, volume {v:.1} mm3", s.name, s.size);
+        }
+        assert!(!doc.shapes.is_empty());
+    }
+}

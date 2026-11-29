@@ -12,6 +12,8 @@ use glam::{Mat4, Quat, Vec3};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+mod copilot_ui;
+
 const SNAPS: &[f32] = &[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
 const AXIS_COLORS: [Color32; 3] = [
     Color32::from_rgb(225, 60, 60),
@@ -177,6 +179,7 @@ pub struct App {
     grid_half: f32,
     title: String,
     dirty: bool,
+    copilot: copilot_ui::Copilot,
 }
 
 impl App {
@@ -207,6 +210,7 @@ impl App {
             grid_half: 100.0,
             title: String::new(),
             dirty: false,
+            copilot: copilot_ui::Copilot::new(&cc.egui_ctx),
         };
         if std::env::args().any(|a| a == "--demo") {
             app.load_demo();
@@ -645,6 +649,7 @@ impl App {
             Key::O if cmd => self.open(),
             Key::N if cmd => self.new_doc(),
             Key::E if cmd => self.export_stl(),
+            Key::L if cmd => self.copilot.focus(),
             Key::Delete | Key::Backspace => self.delete_selected(),
             Key::Escape => {
                 if self.placing.take().is_some() {
@@ -1517,6 +1522,18 @@ impl App {
                 if ui.button("Export STL").clicked() {
                     self.export_stl();
                 }
+                ui.separator();
+                if ui
+                    .selectable_label(self.copilot.open, "✨ AI Copilot")
+                    .on_hover_text("Build and edit with AI (Ctrl+L)")
+                    .clicked()
+                {
+                    if self.copilot.open {
+                        self.copilot.open = false;
+                    } else {
+                        self.copilot.focus();
+                    }
+                }
                 if let Some(a) = action {
                     self.run_action(a);
                 }
@@ -1962,7 +1979,8 @@ Keys
   Ctrl+G / Ctrl+Shift+G: group / ungroup
   H: hole/solid   D: drop   F: fit view
   Arrows: nudge (Ctrl+Up/Down: raise/lower)
-  Ctrl+D duplicate, Ctrl+C/V, Del, Ctrl+Z/Y";
+  Ctrl+D duplicate, Ctrl+C/V, Del, Ctrl+Z/Y
+  Ctrl+L: AI Copilot (drop pictures on it)";
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1970,6 +1988,8 @@ impl eframe::App for App {
         if !ctx.input(|i| i.pointer.any_down()) && ctx.memory(|m| m.focused().is_none()) {
             self.inspector_editing = false;
         }
+        self.copilot_poll();
+        self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
 
         let name = self
@@ -1988,6 +2008,7 @@ impl eframe::App for App {
         self.toolbar(ctx);
         self.status_bar(ctx);
         self.palette(ctx);
+        self.copilot_panel(ctx);
         self.inspector(ctx);
         self.doc.ensure_meshes();
         egui::CentralPanel::default()

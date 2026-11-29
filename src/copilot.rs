@@ -1,0 +1,1073 @@
+//! AI Copilot command layer: the JSON command language the language model speaks,
+//! the system prompt, a streaming parser that yields each command as soon as it is
+//! complete, an instant rule-based parser for simple requests, and `apply`, which
+//! executes a command against the document.
+
+use crate::scene::*;
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// One editor command. Vector fields stay as JSON values so we can be lenient
+/// (models sometimes write `20` instead of `[20,20,20]`, or 2-element arrays).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Command {
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hole: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sides: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+}
+
+impl Command {
+    pub fn new(action: &str) -> Self {
+        Self { action: action.into(), ..Default::default() }
+    }
+    fn with_target(mut self, t: &str) -> Self {
+        self.target = Some(t.into());
+        self
+    }
+}
+
+pub const ACTIONS: &[&str] = &[
+    "add", "delete", "select", "move", "set_transform", "rotate", "scale", "set_color", "set_hole",
+    "set_param", "rename", "duplicate", "group", "ungroup", "mirror", "align", "drop", "view",
+    "clear_scene", "undo", "redo", "chat",
+];
+
+pub const SHAPES: &[&str] = &[
+    "box", "cylinder", "sphere", "cone", "pyramid", "roof", "wedge", "half_sphere", "torus", "tube",
+    "polygon", "star",
+];
+
+/// JSON schema for Ollama's structured output.
+pub fn command_schema() -> Value {
+    let vec3 = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
+    json!({
+        "type": "object",
+        "properties": {
+            "reply": {"type": "string"},
+            "commands": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ACTIONS},
+                        "target": {"type": "string"},
+                        "targets": {"type": "array", "items": {"type": "string"}},
+                        "shape": {"type": "string", "enum": SHAPES},
+                        "name": {"type": "string"},
+                        "position": vec3,
+                        "size": vec3,
+                        "rotation": vec3,
+                        "vector": vec3,
+                        "color": {"type": "string"},
+                        "hole": {"type": "boolean"},
+                        "sides": {"type": "number"},
+                        "ratio": {"type": "number"},
+                        "number": {"type": "number"},
+                        "axis": {"type": "string", "enum": ["x", "y", "z"]},
+                        "mode": {"type": "string", "enum": ["min", "center", "max"]},
+                        "view": {"type": "string", "enum": ["home", "top", "front", "right", "fit"]}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        "required": ["reply", "commands"]
+    })
+}
+
+pub fn system_prompt(scene: &str) -> String {
+    format!(
+        r##"You are the AI copilot inside "TinkerRust 3D", a TinkerCad-style solid modeling app for 3D printing.
+Turn the user's request into editor commands.
+
+COORDINATES: millimetres. Z is up and the workplane is z = 0. X is right, -Y is toward the viewer (front), +Y is back.
+Every shape is described by its bounding box: "position" is the CENTRE OF ITS BASE (bottom face) and "size" is
+[width x, depth y, height z]. A shape resting on the workplane has position z = 0. To stack B on A, B's position z =
+A's position z + A's height. Objects side by side: offset x by about the sum of their half widths.
+
+SHAPES: box, cylinder, sphere, cone, pyramid, roof (triangular prism, ridge along Y), wedge (ramp; tall side at -X),
+half_sphere (dome), torus (ring; size z = tube thickness), tube (hollow cylinder; ratio = wall thickness as a fraction
+of the radius, 0.02-0.95), polygon (prism; sides = number of sides, 6 = hexagon), star (sides = points, ratio = inner
+radius 0.1-0.95). Round shapes: sides = smoothness (default 32; 64 for large parts). Cone: ratio = top radius / bottom
+radius (0 = pointed).
+
+HOLES: any shape can be a hole ("hole": true). A hole only cuts material once it is GROUPED with the solids: add the
+solid part(s), add the hole shape(s) overlapping them, then {{"action":"group","targets":[names...],"name":"..."}}.
+Make holes extend about 1 mm past the faces they cut through (e.g. a through hole in a 4 mm plate: height 6, z = -1).
+
+Respond ONLY with JSON: {{"reply": "<one short friendly sentence>", "commands": [ ... ]}}
+Each command has "action" plus only the fields it needs:
+- add: shape, name, position [x,y,z], size [x,y,z], rotation [deg x,y,z], color (name or #hex), hole, sides, ratio
+- delete / select / drop (rest on the workplane) / ungroup: target
+- move: target, vector [dx,dy,dz] (relative, mm)
+- set_transform: target + absolute position and/or size and/or rotation
+- rotate: target, vector [deg x,y,z] (relative, about the object's centre)
+- scale: target, vector [fx,fy,fz] factors (or number for uniform)
+- set_color: target, color.   set_hole: target, hole (true = hole, false = solid)
+- set_param: target, sides and/or ratio.   rename: target, name
+- duplicate: target, number (copies), vector (offset between copies, mm)
+- group: targets [names] (or target), name. Combines the parts; holes are subtracted from the solids.
+- mirror: target, axis x|y|z.   align: targets, axis x|y|z, mode min|center|max
+- view: view home|top|front|right|fit.   clear_scene.   undo.   redo
+- chat: the user only asked a question; put the answer in reply and make no changes.
+"target" is an object name (as you named it when adding), "selected", "all", "last" (what the previous command
+made) or a kind such as "holes", "cylinders". Give every part a clear, unique name; parts added earlier in the same
+answer can be targeted by name. Compute coordinates yourself for patterns (e.g. 6 holes on a circle of radius r:
+x = r*cos(a), y = r*sin(a)). Keep designs printable: parts touch or overlap, nothing floats, walls at least 1.2 mm.
+
+CURRENT DESIGN:
+{scene}"##
+    )
+}
+
+/// One worked example (keeps small models on-format).
+pub const EXAMPLE_REQUEST: &str = "a 40 mm square plate 4 mm thick with a 10 mm hole in the middle";
+pub const EXAMPLE_ANSWER: &str = r#"{"reply":"Made a 40 mm plate with a 10 mm hole through the centre.","commands":[{"action":"add","shape":"box","name":"Plate","position":[0,0,0],"size":[40,40,4],"color":"blue"},{"action":"add","shape":"cylinder","name":"Center Hole","position":[0,0,-1],"size":[10,10,6],"hole":true},{"action":"group","targets":["Plate","Center Hole"],"name":"Plate"}]}"#;
+
+/// Text description of the design for the prompt.
+pub fn describe_scene(doc: &Document, sel: &[u64]) -> String {
+    if doc.shapes.is_empty() {
+        return "(empty workplane)".into();
+    }
+    let mut out = format!("{} objects (units mm):\n", doc.shapes.len());
+    for s in doc.shapes.iter().take(80) {
+        let (mn, mx) = s.world_bbox();
+        let kind = match &s.kind {
+            ShapeKind::Prim { kind, .. } => shape_word(*kind).to_string(),
+            ShapeKind::Group { children, .. } => format!("group of {}", children.len()),
+            ShapeKind::Imported { .. } => "imported mesh".into(),
+        };
+        out += &format!(
+            "- \"{}\" {}{} color {} position [{}] size [{}] rotation [{}] bbox x {:.1}..{:.1} y {:.1}..{:.1} z {:.1}..{:.1}{}{}\n",
+            s.name,
+            kind,
+            if s.hole { " HOLE" } else { "" },
+            hex(s.color),
+            fmt3(s.pos),
+            fmt3(s.size),
+            fmt3(s.rot),
+            mn.x, mx.x, mn.y, mx.y, mn.z, mx.z,
+            if sel.contains(&s.id) { " [selected]" } else { "" },
+            if s.hidden { " [hidden]" } else { "" },
+        );
+    }
+    if doc.shapes.len() > 80 {
+        out += &format!("... and {} more\n", doc.shapes.len() - 80);
+    }
+    out
+}
+
+fn fmt3(v: Vec3) -> String {
+    let f = |x: f32| {
+        let r = (x * 100.0).round() / 100.0;
+        if r == r.trunc() { format!("{}", r as i64) } else { format!("{r}") }
+    };
+    format!("{},{},{}", f(v.x), f(v.y), f(v.z))
+}
+
+pub fn hex(c: [f32; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", (c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8)
+}
+
+pub fn shape_word(k: PrimKind) -> &'static str {
+    match k {
+        PrimKind::Box => "box",
+        PrimKind::Cylinder => "cylinder",
+        PrimKind::Sphere => "sphere",
+        PrimKind::Cone => "cone",
+        PrimKind::Pyramid => "pyramid",
+        PrimKind::Roof => "roof",
+        PrimKind::Wedge => "wedge",
+        PrimKind::HalfSphere => "half_sphere",
+        PrimKind::Torus => "torus",
+        PrimKind::Tube => "tube",
+        PrimKind::Polygon => "polygon",
+        PrimKind::Star => "star",
+    }
+}
+
+/// Shape word (with common synonyms) -> kind and an optional preset side count.
+pub fn parse_shape(s: &str) -> Option<(PrimKind, Option<u32>)> {
+    let s = s.trim().to_lowercase().replace([' ', '-'], "_");
+    let s = s.trim_end_matches('s');
+    Some(match s {
+        "box" | "boxe" | "cube" | "block" | "brick" | "plate" | "slab" => (PrimKind::Box, None),
+        "cylinder" | "cyl" | "rod" | "disc" | "disk" | "peg" | "post" => (PrimKind::Cylinder, None),
+        "sphere" | "ball" | "orb" => (PrimKind::Sphere, None),
+        "cone" => (PrimKind::Cone, None),
+        "pyramid" => (PrimKind::Pyramid, None),
+        "roof" | "prism" | "triangular_prism" => (PrimKind::Roof, None),
+        "wedge" | "ramp" => (PrimKind::Wedge, None),
+        "half_sphere" | "halfsphere" | "hemisphere" | "dome" => (PrimKind::HalfSphere, None),
+        "toru" | "torus" | "ring" | "donut" | "doughnut" => (PrimKind::Torus, None),
+        "tube" | "pipe" => (PrimKind::Tube, None),
+        "polygon" => (PrimKind::Polygon, None),
+        "hexagon" | "hex" => (PrimKind::Polygon, Some(6)),
+        "octagon" => (PrimKind::Polygon, Some(8)),
+        "pentagon" => (PrimKind::Polygon, Some(5)),
+        "triangle" => (PrimKind::Polygon, Some(3)),
+        "star" => (PrimKind::Star, None),
+        _ => return None,
+    })
+}
+
+const COLORS: &[(&str, [u8; 3])] = &[
+    ("red", [229, 57, 51]),
+    ("dark red", [150, 25, 25]),
+    ("orange", [245, 140, 30]),
+    ("yellow", [250, 205, 40]),
+    ("gold", [212, 175, 55]),
+    ("green", [50, 170, 75]),
+    ("dark green", [25, 100, 45]),
+    ("lime", [140, 200, 50]),
+    ("teal", [25, 160, 160]),
+    ("cyan", [40, 200, 220]),
+    ("light blue", [120, 180, 240]),
+    ("sky blue", [110, 180, 235]),
+    ("blue", [40, 120, 230]),
+    ("navy", [30, 50, 120]),
+    ("dark blue", [30, 55, 150]),
+    ("purple", [140, 75, 190]),
+    ("violet", [150, 90, 210]),
+    ("magenta", [220, 50, 180]),
+    ("pink", [235, 90, 155]),
+    ("brown", [130, 85, 45]),
+    ("tan", [210, 180, 140]),
+    ("beige", [225, 210, 175]),
+    ("white", [242, 242, 242]),
+    ("silver", [190, 192, 198]),
+    ("light gray", [200, 200, 200]),
+    ("light grey", [200, 200, 200]),
+    ("gray", [128, 128, 128]),
+    ("grey", [128, 128, 128]),
+    ("dark gray", [70, 70, 70]),
+    ("dark grey", [70, 70, 70]),
+    ("black", [30, 30, 30]),
+];
+
+pub fn parse_color(s: &str) -> Option<[f32; 3]> {
+    let s = s.trim().to_lowercase();
+    if let Some(h) = s.strip_prefix('#') {
+        let v = |i: usize, n: usize| u8::from_str_radix(&h[i..i + n], 16).ok();
+        let rgb = match h.len() {
+            6 => [v(0, 2)?, v(2, 2)?, v(4, 2)?],
+            3 => [v(0, 1)? * 17, v(1, 1)? * 17, v(2, 1)? * 17],
+            _ => return None,
+        };
+        return Some(rgb.map(|c| c as f32 / 255.0));
+    }
+    let s = s.replace('_', " ");
+    COLORS
+        .iter()
+        .find(|(n, _)| *n == s)
+        .or_else(|| COLORS.iter().filter(|(n, _)| s.contains(n)).max_by_key(|(n, _)| n.len()))
+        .map(|(_, c)| c.map(|x| x as f32 / 255.0))
+}
+
+/// Lenient vec3: `[x,y,z]`, `[x,y]` (z = fill), or a single number (uniform).
+pub fn vec3(v: &Option<Value>, fill: f32) -> Option<Vec3> {
+    match v.as_ref()? {
+        Value::Number(n) => Some(Vec3::splat(n.as_f64()? as f32)),
+        Value::Array(a) => {
+            let g = |i: usize| a.get(i).and_then(|x| x.as_f64()).map(|x| x as f32);
+            let x = g(0)?;
+            Some(Vec3::new(x, g(1).unwrap_or(fill), g(2).unwrap_or(fill)))
+        }
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------ streaming
+
+#[derive(Deserialize)]
+struct AiOut {
+    #[serde(default)]
+    reply: String,
+    #[serde(default)]
+    commands: Vec<Value>,
+}
+
+/// Incremental parser for a streamed `{"reply": "...", "commands": [ {...}, ... ]}`.
+/// Yields the reply text as it grows and each command the moment its closing brace arrives.
+#[derive(Default)]
+pub struct StreamParser {
+    pub buf: String,
+    scanned: usize,
+    in_string: bool,
+    escape: bool,
+    depth: i32,
+    cmds_start: Option<usize>,
+    obj_start: Option<usize>,
+    pub emitted: usize,
+}
+
+impl StreamParser {
+    pub fn push(&mut self, chunk: &str) -> Vec<Command> {
+        self.buf.push_str(chunk);
+        let mut out = vec![];
+        if self.cmds_start.is_none() {
+            if let Some(k) = find_key(&self.buf, "commands") {
+                if let Some(b) = self.buf[k..].find('[') {
+                    self.cmds_start = Some(k + b + 1);
+                    self.scanned = k + b + 1;
+                }
+            }
+        }
+        if self.cmds_start.is_none() {
+            return out;
+        }
+        let bytes = self.buf.as_bytes();
+        let mut i = self.scanned;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if self.in_string {
+                if self.escape {
+                    self.escape = false;
+                } else if c == b'\\' {
+                    self.escape = true;
+                } else if c == b'"' {
+                    self.in_string = false;
+                }
+            } else {
+                match c {
+                    b'"' => self.in_string = true,
+                    b'{' => {
+                        if self.depth == 0 {
+                            self.obj_start = Some(i);
+                        }
+                        self.depth += 1;
+                    }
+                    b'}' => {
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            if let Some(s) = self.obj_start.take() {
+                                if let Ok(cmd) = serde_json::from_str::<Command>(&self.buf[s..=i]) {
+                                    if !cmd.action.is_empty() {
+                                        out.push(cmd);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        self.scanned = i;
+        self.emitted += out.len();
+        out
+    }
+
+    /// Best-effort decode of the (possibly unfinished) "reply" string.
+    pub fn reply_so_far(&self) -> String {
+        let Some(k) = find_key(&self.buf, "reply") else { return String::new() };
+        let rest = &self.buf[k..];
+        let Some(q) = rest.find('"') else { return String::new() };
+        let mut out = String::new();
+        let mut chars = rest[q + 1..].chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                            out.push(c);
+                        }
+                    }
+                    Some(c) => out.push(c),
+                    None => break,
+                },
+                c => out.push(c),
+            }
+        }
+        out
+    }
+}
+
+fn find_key(s: &str, key: &str) -> Option<usize> {
+    let pat = format!("\"{key}\"");
+    let k = s.find(&pat)? + pat.len();
+    let colon = s[k..].find(':')?;
+    Some(k + colon + 1)
+}
+
+/// Parse a full model answer; tolerant of code fences, `<think>` blocks and bare arrays.
+pub fn parse_ai_content(content: &str) -> Result<(String, Vec<Command>), String> {
+    let mut s = content.trim();
+    if let Some(end) = s.find("</think>") {
+        s = s[end + 8..].trim();
+    }
+    let s = s.trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+    let start = s.find(['{', '[']).ok_or_else(|| "the model did not return JSON".to_string())?;
+    let s = &s[start..];
+    let out: AiOut = if s.starts_with('[') {
+        AiOut { reply: String::new(), commands: serde_json::from_str(s).map_err(|e| e.to_string())? }
+    } else {
+        let mut de = serde_json::Deserializer::from_str(s).into_iter::<Value>();
+        let v = de.next().ok_or("empty JSON")?.map_err(|e| format!("invalid JSON from the model: {e}"))?;
+        if v.get("action").is_some() {
+            AiOut { reply: String::new(), commands: vec![v] }
+        } else {
+            serde_json::from_value(v).map_err(|e| e.to_string())?
+        }
+    };
+    let cmds = out
+        .commands
+        .into_iter()
+        .filter_map(|c| serde_json::from_value::<Command>(c).ok())
+        .filter(|c| !c.action.is_empty())
+        .collect();
+    Ok((out.reply, cmds))
+}
+
+// ------------------------------------------------------------------ instant commands
+
+fn number_mm(words: &[&str]) -> Option<f32> {
+    for (i, w) in words.iter().enumerate() {
+        let t = w.trim_end_matches("mm");
+        if let Ok(v) = t.parse::<f32>() {
+            let unit_next = words.get(i + 1).copied();
+            if w.ends_with("mm") || unit_next == Some("mm") || unit_next.is_none() || unit_next.is_some_and(|u| parse_shape(u).is_some()) {
+                return Some(v);
+            }
+            if unit_next == Some("cm") {
+                return Some(v * 10.0);
+            }
+        }
+    }
+    None
+}
+
+/// Simple requests handled instantly, without a language model.
+pub fn parse_simple(text: &str) -> Option<Vec<Command>> {
+    let t = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let t = t.trim_start_matches("please ").trim();
+    match t {
+        "undo" | "undo that" | "undo it" => return Some(vec![Command::new("undo")]),
+        "redo" | "redo that" => return Some(vec![Command::new("redo")]),
+        "clear" | "clear scene" | "clear the scene" | "clear all" | "delete everything" | "delete all" | "start over" => {
+            return Some(vec![Command::new("clear_scene")])
+        }
+        "delete" | "delete it" | "delete selected" | "delete selection" | "remove it" | "delete that" => {
+            return Some(vec![Command::new("delete").with_target("selected")])
+        }
+        "group" | "group them" | "group it" | "group selected" | "group selection" | "combine them" => {
+            return Some(vec![Command::new("group").with_target("selected")])
+        }
+        "group all" | "group everything" => return Some(vec![Command::new("group").with_target("all")]),
+        "ungroup" | "ungroup it" | "ungroup selected" => return Some(vec![Command::new("ungroup").with_target("selected")]),
+        "make it a hole" | "turn it into a hole" | "hole" | "make hole" => {
+            let mut c = Command::new("set_hole").with_target("selected");
+            c.hole = Some(true);
+            return Some(vec![c]);
+        }
+        "make it solid" | "solid" | "turn it into a solid" => {
+            let mut c = Command::new("set_hole").with_target("selected");
+            c.hole = Some(false);
+            return Some(vec![c]);
+        }
+        "drop it" | "drop" | "drop to workplane" | "put it on the workplane" => {
+            return Some(vec![Command::new("drop").with_target("selected")])
+        }
+        "duplicate" | "duplicate it" | "copy it" => {
+            let mut c = Command::new("duplicate").with_target("selected");
+            c.number = Some(1.0);
+            return Some(vec![c]);
+        }
+        _ => {}
+    }
+    for v in ["top", "front", "right", "home"] {
+        if t == format!("{v} view") || t == format!("view {v}") || t == format!("show {v}") {
+            let mut c = Command::new("view");
+            c.view = Some(v.into());
+            return Some(vec![c]);
+        }
+    }
+    if t == "fit" || t == "zoom to fit" || t == "fit view" {
+        let mut c = Command::new("view");
+        c.view = Some("fit".into());
+        return Some(vec![c]);
+    }
+    // "add a red 30mm box", "add a blue sphere", "add a box hole"
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if matches!(words.first(), Some(&"add") | Some(&"insert") | Some(&"place")) && words.len() <= 7 {
+        let rest = &words[1..];
+        let (kind, preset) = rest.iter().find_map(|w| parse_shape(w))?;
+        let allowed = |w: &str| {
+            matches!(w, "a" | "an" | "one" | "new" | "hole" | "mm" | "solid")
+                || parse_shape(w).is_some()
+                || parse_color(w).is_some()
+                || w.trim_end_matches("mm").parse::<f32>().is_ok()
+        };
+        // anything more descriptive ("add a box on top of the cylinder") goes to the model
+        if !rest.iter().all(|w| allowed(w)) {
+            return None;
+        }
+        let mut c = Command::new("add");
+        c.shape = Some(shape_word(kind).into());
+        if let Some(n) = preset {
+            c.sides = Some(n as f32);
+        }
+        c.hole = rest.contains(&"hole").then_some(true);
+        c.color = rest.iter().find(|w| parse_color(w).is_some()).map(|w| w.to_string());
+        if let Some(mm) = number_mm(rest) {
+            c.size = Some(json!(mm));
+        }
+        return Some(vec![c]);
+    }
+    None
+}
+
+// ------------------------------------------------------------------ apply
+
+/// Side effects the app handles itself.
+#[derive(Debug, PartialEq)]
+pub enum Effect {
+    None,
+    View(String),
+    Undo,
+    Redo,
+}
+
+/// Does this action change the document? (Those start the Copilot's undo step.)
+pub fn is_mutating(action: &str) -> bool {
+    !matches!(action, "chat" | "view" | "select" | "undo" | "redo")
+}
+
+fn unique_name(doc: &Document, base: &str, skip: Option<u64>) -> String {
+    let base = base.trim();
+    let base = if base.is_empty() { "Shape" } else { base };
+    let taken = |n: &str| doc.shapes.iter().any(|s| Some(s.id) != skip && s.name.eq_ignore_ascii_case(n));
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap()
+}
+
+/// "Name_Tag", "name-tag" and "Name Tag" all compare equal.
+fn norm_name(s: &str) -> String {
+    s.to_lowercase().replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Resolve a target spec to top-level shape ids.
+pub fn resolve(doc: &Document, sel: &[u64], last: &[u64], spec: &str) -> Result<Vec<u64>, String> {
+    let s = spec.trim();
+    let l = s.to_lowercase();
+    let ids: Vec<u64> = match l.as_str() {
+        "selected" | "selection" | "it" | "this" | "them" | "these" => sel.to_vec(),
+        "all" | "everything" | "*" => doc.shapes.iter().map(|s| s.id).collect(),
+        "last" | "previous" => last.to_vec(),
+        "holes" => doc.shapes.iter().filter(|s| s.hole).map(|s| s.id).collect(),
+        "solids" => doc.shapes.iter().filter(|s| !s.hole).map(|s| s.id).collect(),
+        "groups" => doc.shapes.iter().filter(|s| s.is_group()).map(|s| s.id).collect(),
+        _ => {
+            if let Some(n) = l.strip_prefix("id:").and_then(|x| x.trim().parse::<u64>().ok()) {
+                vec![n]
+            } else if let Some(sh) = doc.shapes.iter().find(|x| x.name.eq_ignore_ascii_case(s) || norm_name(&x.name) == norm_name(s)) {
+                vec![sh.id]
+            } else if let Some((k, _)) = parse_shape(&l).filter(|_| l.ends_with('s')) {
+                doc.shapes
+                    .iter()
+                    .filter(|x| matches!(x.kind, ShapeKind::Prim { kind, .. } if kind == k))
+                    .map(|x| x.id)
+                    .collect()
+            } else {
+                let n = norm_name(s);
+                doc.shapes.iter().filter(|x| norm_name(&x.name).contains(&n)).map(|x| x.id).collect()
+            }
+        }
+    };
+    let ids: Vec<u64> = ids.into_iter().filter(|id| doc.find(*id).is_some()).collect();
+    if ids.is_empty() {
+        return Err(match l.as_str() {
+            "selected" | "selection" | "it" | "this" | "them" | "these" => "nothing is selected".into(),
+            _ => format!("no object matches \"{s}\""),
+        });
+    }
+    Ok(ids)
+}
+
+fn targets(doc: &Document, sel: &[u64], last: &[u64], c: &Command) -> Result<Vec<u64>, String> {
+    if let Some(list) = c.targets.as_ref().filter(|l| !l.is_empty()) {
+        let mut out = Vec::new();
+        for t in list {
+            for id in resolve(doc, sel, last, t)? {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        return Ok(out);
+    }
+    resolve(doc, sel, last, c.target.as_deref().unwrap_or("selected"))
+}
+
+fn names(doc: &Document, ids: &[u64]) -> String {
+    let n: Vec<String> = ids.iter().filter_map(|id| doc.find(*id)).map(|s| format!("\"{}\"", s.name)).collect();
+    if n.len() > 4 {
+        format!("{} and {} more", n[..3].join(", "), n.len() - 3)
+    } else {
+        n.join(", ")
+    }
+}
+
+fn clamp_sides(kind: PrimKind, v: f32) -> u32 {
+    let (lo, hi) = kind.sides_param().map(|(_, lo, hi)| (lo, hi)).unwrap_or((3, 96));
+    (v.round() as i64).clamp(lo as i64, hi as i64) as u32
+}
+
+fn clamp_ratio(kind: PrimKind, v: f32) -> f32 {
+    let (lo, hi) = kind.ratio_param().map(|(_, lo, hi)| (lo, hi)).unwrap_or((0.0, 1.0));
+    v.clamp(lo, hi)
+}
+
+/// Execute one command. Returns a short log line and any effect for the app.
+pub fn apply(doc: &mut Document, sel: &mut Vec<u64>, last: &mut Vec<u64>, c: &Command) -> Result<(String, Effect), String> {
+    let action = c.action.trim().to_lowercase();
+    let r = match action.as_str() {
+        "add" => {
+            let shape = c.shape.as_deref().unwrap_or("box");
+            let (kind, preset) = parse_shape(shape).ok_or_else(|| format!("unknown shape \"{shape}\""))?;
+            let d = PALETTE.iter().find(|d| d.kind == kind && !d.hole).expect("palette entry");
+            let id = doc.alloc_id();
+            let mut s = Shape::new_prim(id, d);
+            // small models sometimes put the name in "target" and the position in "vector"
+            let given_name = c.name.clone().or_else(|| c.target.clone()).filter(|n| !n.trim().is_empty());
+            let hole = c.hole.unwrap_or_else(|| given_name.as_deref().is_some_and(|n| n.to_lowercase().contains("hole")));
+            s.hole = hole;
+            if hole {
+                s.color = HOLE_COLOR;
+            }
+            if let Some(col) = c.color.as_deref().and_then(parse_color) {
+                s.color = col;
+            }
+            let sides = c.sides.map(|v| clamp_sides(kind, v)).or(preset);
+            if let ShapeKind::Prim { sides: ps, ratio: pr, .. } = &mut s.kind {
+                if let Some(n) = sides.filter(|_| kind.sides_param().is_some()) {
+                    *ps = n;
+                }
+                if let Some(r) = c.ratio.filter(|_| kind.ratio_param().is_some()) {
+                    *pr = clamp_ratio(kind, r);
+                }
+            }
+            s.invalidate();
+            s.ensure_mesh();
+            if let Some(sz) = vec3(&c.size, f32::NAN) {
+                // a 2-element size keeps the default height
+                let z = if sz.z.is_nan() { s.size.z } else { sz.z };
+                s.size = Vec3::new(sz.x, sz.y, z).max(Vec3::splat(0.05));
+            }
+            if let Some(p) = vec3(&c.position, 0.0).or_else(|| vec3(&c.vector, 0.0)) {
+                s.pos = p;
+            }
+            if let Some(r) = vec3(&c.rotation, 0.0) {
+                s.rot = r;
+            }
+            let base = given_name.unwrap_or_else(|| {
+                let mut n = s.name.clone();
+                if hole {
+                    n.push_str(" Hole");
+                }
+                n
+            });
+            s.name = unique_name(doc, &base, None);
+            let msg = format!(
+                "added {} \"{}\" {:.0}x{:.0}x{:.0} mm",
+                if hole { "hole" } else { shape_word(kind) },
+                s.name,
+                s.size.x,
+                s.size.y,
+                s.size.z
+            );
+            doc.shapes.push(s);
+            *last = vec![id];
+            *sel = vec![id];
+            (msg, Effect::None)
+        }
+        "delete" | "remove" => {
+            let ids = targets(doc, sel, last, c)?;
+            let n = names(doc, &ids);
+            doc.shapes.retain(|s| !ids.contains(&s.id));
+            sel.retain(|id| !ids.contains(id));
+            (format!("deleted {n}"), Effect::None)
+        }
+        "select" => {
+            let ids = targets(doc, sel, last, c)?;
+            let msg = format!("selected {}", names(doc, &ids));
+            *sel = ids;
+            (msg, Effect::None)
+        }
+        "move" => {
+            let ids = targets(doc, sel, last, c)?;
+            let v = vec3(&c.vector, 0.0).or_else(|| vec3(&c.position, 0.0)).ok_or("move needs a vector")?;
+            for id in &ids {
+                if let Some(s) = doc.find_mut(*id) {
+                    s.pos += v;
+                }
+            }
+            *last = ids.clone();
+            (format!("moved {} by [{}]", names(doc, &ids), fmt3(v)), Effect::None)
+        }
+        "set_transform" | "transform" => {
+            let ids = targets(doc, sel, last, c)?;
+            for id in &ids {
+                if let Some(s) = doc.find_mut(*id) {
+                    if let Some(p) = vec3(&c.position, f32::NAN) {
+                        s.pos = Vec3::new(p.x, if p.y.is_nan() { s.pos.y } else { p.y }, if p.z.is_nan() { s.pos.z } else { p.z });
+                    }
+                    if let Some(sz) = vec3(&c.size, f32::NAN) {
+                        let keep = s.size;
+                        s.size = Vec3::new(sz.x, if sz.y.is_nan() { keep.y } else { sz.y }, if sz.z.is_nan() { keep.z } else { sz.z })
+                            .max(Vec3::splat(0.05));
+                    }
+                    if let Some(r) = vec3(&c.rotation, 0.0) {
+                        s.rot = r;
+                    }
+                }
+            }
+            *last = ids.clone();
+            (format!("set the transform of {}", names(doc, &ids)), Effect::None)
+        }
+        "rotate" => {
+            let ids = targets(doc, sel, last, c)?;
+            let v = vec3(&c.vector, 0.0).or_else(|| vec3(&c.rotation, 0.0)).ok_or("rotate needs a vector of degrees")?;
+            let q = euler_quat(v);
+            for id in &ids {
+                if let Some(s) = doc.find_mut(*id) {
+                    let (mn, mx) = s.world_bbox();
+                    let center = (mn + mx) * 0.5;
+                    s.set_quat(q * s.quat());
+                    s.pos = center + q * (s.pos - center);
+                }
+            }
+            *last = ids.clone();
+            (format!("rotated {} by [{}]°", names(doc, &ids), fmt3(v)), Effect::None)
+        }
+        "scale" => {
+            let ids = targets(doc, sel, last, c)?;
+            let f = vec3(&c.vector, 1.0).or_else(|| c.number.map(Vec3::splat)).ok_or("scale needs factors")?;
+            if f.min_element() <= 0.0 {
+                return Err("scale factors must be positive".into());
+            }
+            for id in &ids {
+                if let Some(s) = doc.find_mut(*id) {
+                    s.size = (s.size * f).max(Vec3::splat(0.05));
+                }
+            }
+            *last = ids.clone();
+            (format!("scaled {} by [{}]", names(doc, &ids), fmt3(f)), Effect::None)
+        }
+        "set_color" | "color" => {
+            let ids = targets(doc, sel, last, c)?;
+            let name = c.color.as_deref().ok_or("set_color needs a color")?;
+            let col = parse_color(name).ok_or_else(|| format!("unknown color \"{name}\""))?;
+            for id in &ids {
+                if let Some(s) = doc.find_mut(*id) {
+                    s.color = col;
+                    s.multicolor = false;
+                }
+            }
+            (format!("colored {} {name}", names(doc, &ids)), Effect::None)
+        }
+        "set_hole" | "hole" | "solid" => {
+            let ids = targets(doc, sel, last, c)?;
+            let hole = if action == "solid" { false } else { c.hole.unwrap_or(true) };
+            for id in &ids {
+                if let Some(s) = doc.find_mut(*id) {
+                    s.hole = hole;
+                }
+            }
+            (format!("made {} {}", names(doc, &ids), if hole { "a hole" } else { "solid" }), Effect::None)
+        }
+        "set_param" => {
+            let ids = targets(doc, sel, last, c)?;
+            let mut n = 0;
+            for id in &ids {
+                if let Some(s) = doc.find_mut(*id) {
+                    if let ShapeKind::Prim { kind, sides, ratio } = &mut s.kind {
+                        if let Some(v) = c.sides.filter(|_| kind.sides_param().is_some()) {
+                            *sides = clamp_sides(*kind, v);
+                        }
+                        if let Some(v) = c.ratio.filter(|_| kind.ratio_param().is_some()) {
+                            *ratio = clamp_ratio(*kind, v);
+                        }
+                        s.invalidate();
+                        s.ensure_mesh();
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 {
+                return Err("set_param only works on basic shapes".into());
+            }
+            (format!("updated the shape of {}", names(doc, &ids)), Effect::None)
+        }
+        "rename" => {
+            let ids = targets(doc, sel, last, c)?;
+            let new = c.name.as_deref().ok_or("rename needs a name")?;
+            let id = ids[0];
+            let n = unique_name(doc, new, Some(id));
+            let old = doc.find(id).map(|s| s.name.clone()).unwrap_or_default();
+            if let Some(s) = doc.find_mut(id) {
+                s.name = n.clone();
+            }
+            (format!("renamed \"{old}\" to \"{n}\""), Effect::None)
+        }
+        "duplicate" | "copy" => {
+            let ids = targets(doc, sel, last, c)?;
+            let count = c.number.unwrap_or(1.0).round().clamp(1.0, 100.0) as usize;
+            let mut new_ids = Vec::new();
+            for id in &ids {
+                let Some(src) = doc.find(*id).cloned() else { continue };
+                let off = vec3(&c.vector, 0.0).unwrap_or(Vec3::new(src.size.x + 5.0, 0.0, 0.0));
+                for i in 1..=count {
+                    let mut n = src.clone();
+                    n.reassign_ids(&mut doc.next_id);
+                    n.pos += off * i as f32;
+                    n.name = unique_name(doc, &src.name, None);
+                    new_ids.push(n.id);
+                    doc.shapes.push(n);
+                }
+            }
+            let msg = format!("made {} cop{} of {}", new_ids.len(), if new_ids.len() == 1 { "y" } else { "ies" }, names(doc, &ids));
+            *last = new_ids.clone();
+            *sel = new_ids;
+            (msg, Effect::None)
+        }
+        "group" | "combine" => {
+            let ids = targets(doc, sel, last, c)?;
+            if ids.len() < 2 {
+                return Err(format!("group needs at least two objects (got {})", names(doc, &ids)));
+            }
+            let n = names(doc, &ids);
+            let gid = doc.group(&ids).ok_or("could not group")?;
+            let gname = unique_name(doc, c.name.as_deref().unwrap_or("Group"), Some(gid));
+            if let Some(g) = doc.find_mut(gid) {
+                g.name = gname.clone();
+                if let Some(col) = c.color.as_deref().and_then(parse_color) {
+                    g.color = col;
+                    g.multicolor = false;
+                }
+            }
+            *last = vec![gid];
+            *sel = vec![gid];
+            (format!("grouped {n} into \"{gname}\""), Effect::None)
+        }
+        "ungroup" => {
+            let ids = targets(doc, sel, last, c)?;
+            let mut out = Vec::new();
+            for id in ids {
+                out.extend(doc.ungroup(id));
+            }
+            let msg = format!("ungrouped into {}", names(doc, &out));
+            *last = out.clone();
+            *sel = out;
+            (msg, Effect::None)
+        }
+        "mirror" | "flip" => {
+            let ids = targets(doc, sel, last, c)?;
+            let axis = match c.axis.as_deref().unwrap_or("x").to_lowercase().as_str() {
+                "y" => 1,
+                "z" => 2,
+                _ => 0,
+            };
+            for id in &ids {
+                if let Some(s) = doc.find_mut(*id) {
+                    s.mirror[axis] = !s.mirror[axis];
+                }
+            }
+            (format!("mirrored {} along {}", names(doc, &ids), ["X", "Y", "Z"][axis]), Effect::None)
+        }
+        "align" => {
+            let ids = targets(doc, sel, last, c)?;
+            let axis = match c.axis.as_deref().unwrap_or("x").to_lowercase().as_str() {
+                "y" => 1,
+                "z" => 2,
+                _ => 0,
+            };
+            let mode = match c.mode.as_deref().unwrap_or("center") {
+                "min" => 0,
+                "max" => 2,
+                _ => 1,
+            };
+            let boxes: Vec<(u64, (Vec3, Vec3))> = ids.iter().filter_map(|id| doc.find(*id).map(|s| (*id, s.world_bbox()))).collect();
+            let mn = boxes.iter().map(|(_, b)| b.0[axis]).fold(f32::INFINITY, f32::min);
+            let mx = boxes.iter().map(|(_, b)| b.1[axis]).fold(f32::NEG_INFINITY, f32::max);
+            let target = [mn, (mn + mx) * 0.5, mx][mode];
+            for (id, (bmn, bmx)) in boxes {
+                let cur = [bmn[axis], (bmn[axis] + bmx[axis]) * 0.5, bmx[axis]][mode];
+                if let Some(s) = doc.find_mut(id) {
+                    s.pos[axis] += target - cur;
+                }
+            }
+            (format!("aligned {} on {}", names(doc, &ids), ["X", "Y", "Z"][axis]), Effect::None)
+        }
+        "drop" => {
+            let ids = targets(doc, sel, last, c)?;
+            for id in &ids {
+                if let Some(s) = doc.find_mut(*id) {
+                    let (mn, _) = s.world_bbox();
+                    s.pos.z -= mn.z;
+                }
+            }
+            (format!("dropped {} onto the workplane", names(doc, &ids)), Effect::None)
+        }
+        "clear_scene" | "clear" => {
+            let n = doc.shapes.len();
+            doc.shapes.clear();
+            sel.clear();
+            last.clear();
+            (format!("cleared {n} objects"), Effect::None)
+        }
+        "view" => {
+            let v = c.view.clone().or_else(|| c.target.clone()).unwrap_or_else(|| "fit".into());
+            (format!("view: {v}"), Effect::View(v.to_lowercase()))
+        }
+        "undo" => ("undo".into(), Effect::Undo),
+        "redo" => ("redo".into(), Effect::Redo),
+        "chat" => (String::new(), Effect::None),
+        other => return Err(format!("unknown action \"{other}\"")),
+    };
+    doc.ensure_meshes();
+    Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(doc: &mut Document, json: &str) -> Vec<Result<String, String>> {
+        let (_, cmds) = parse_ai_content(json).unwrap();
+        let (mut sel, mut last) = (vec![], vec![]);
+        cmds.iter().map(|c| apply(doc, &mut sel, &mut last, c).map(|r| r.0)).collect()
+    }
+
+    #[test]
+    fn few_shot_plate_with_hole_builds_a_group() {
+        let mut doc = Document::default();
+        let logs = run(&mut doc, EXAMPLE_ANSWER);
+        assert!(logs.iter().all(|l| l.is_ok()), "{logs:?}");
+        assert_eq!(doc.shapes.len(), 1);
+        let g = &doc.shapes[0];
+        assert_eq!(g.name, "Plate");
+        assert!(g.is_group() && !g.hole);
+        let vol = g.mesh().transformed(g.matrix()).volume();
+        let expect = 40.0 * 40.0 * 4.0 - std::f32::consts::PI * 25.0 * 4.0;
+        assert!((vol - expect).abs() / expect < 0.02, "vol {vol} vs {expect}");
+    }
+
+    #[test]
+    fn stream_parser_yields_commands_as_they_complete() {
+        let full = EXAMPLE_ANSWER;
+        let mut p = StreamParser::default();
+        let mut got = vec![];
+        for ch in full.as_bytes().chunks(7) {
+            got.extend(p.push(std::str::from_utf8(ch).unwrap()));
+            if got.len() == 1 {
+                assert!(p.reply_so_far().starts_with("Made a 40 mm plate"));
+            }
+        }
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[2].action, "group");
+        assert_eq!(got[2].targets.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn lenient_parsing() {
+        let (r, c) = parse_ai_content("<think>hmm</think>```json\n{\"reply\":\"ok\",\"commands\":[{\"action\":\"add\",\"shape\":\"ball\",\"size\":15}]}\n```").unwrap();
+        assert_eq!(r, "ok");
+        let mut doc = Document::default();
+        let (mut s, mut l) = (vec![], vec![]);
+        apply(&mut doc, &mut s, &mut l, &c[0]).unwrap();
+        assert_eq!(doc.shapes[0].size, Vec3::splat(15.0));
+        assert!(parse_ai_content("sorry I can't").is_err());
+    }
+
+    #[test]
+    fn targets_by_name_kind_and_selection() {
+        let mut doc = Document::default();
+        run(&mut doc, r##"{"commands":[{"action":"add","shape":"cylinder","name":"Peg"},{"action":"add","shape":"cylinder","name":"Peg"},{"action":"add","shape":"box","name":"Base","color":"#ff0000"}]}"##);
+        assert_eq!(doc.shapes[1].name, "Peg 2");
+        assert_eq!(resolve(&doc, &[], &[], "cylinders").unwrap().len(), 2);
+        assert_eq!(resolve(&doc, &[], &[], "peg").unwrap().len(), 1);
+        assert!(resolve(&doc, &[], &[], "selected").is_err());
+        assert_eq!(doc.shapes[2].color, [1.0, 0.0, 0.0]);
+        let logs = run(&mut doc, r#"{"commands":[{"action":"duplicate","target":"Base","number":3,"vector":[25,0,0]},{"action":"align","targets":["cylinders"],"axis":"x","mode":"min"},{"action":"group","target":"nothing"}]}"#);
+        assert!(logs[0].is_ok() && logs[1].is_ok() && logs[2].is_err(), "{logs:?}");
+        assert_eq!(doc.shapes.len(), 6);
+        assert_eq!(doc.shapes.last().unwrap().pos.x, 75.0);
+    }
+
+    #[test]
+    fn tolerates_small_model_habits() {
+        // what qwen3:4b actually produced in a live run
+        let mut doc = Document::default();
+        let logs = run(&mut doc, r#"{"reply":"ok","commands":[
+            {"action":"add","target":"name_tag","shape":"box","size":[60,30,3],"vector":[0,0,0]},
+            {"action":"add","target":"keyring_hole","shape":"cylinder","size":[5,5,6],"vector":[-24,0,-1]},
+            {"action":"group","targets":["name_tag","keyring_hole"]}]}"#);
+        assert!(logs.iter().all(|l| l.is_ok()), "{logs:?}");
+        assert_eq!(doc.shapes.len(), 1);
+        let g = &doc.shapes[0];
+        let vol = g.mesh().transformed(g.matrix()).volume();
+        assert!(vol < 60.0 * 30.0 * 3.0 - 40.0, "hole was not cut: {vol}");
+        assert_eq!(resolve(&doc, &[], &[], "group").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn instant_commands() {
+        assert_eq!(parse_simple("Undo").unwrap()[0].action, "undo");
+        let c = &parse_simple("add a red 30mm box").unwrap()[0];
+        assert_eq!((c.shape.as_deref(), c.color.as_deref(), c.size.clone()), (Some("box"), Some("red"), Some(json!(30.0))));
+        let c = &parse_simple("add a hexagon").unwrap()[0];
+        assert_eq!((c.shape.as_deref(), c.sides), (Some("polygon"), Some(6.0)));
+        assert!(parse_simple("add a cylinder hole").unwrap()[0].hole == Some(true));
+        assert!(parse_simple("add a box on top of the cylinder").is_none());
+        assert!(parse_simple("make a phone stand").is_none());
+        assert_eq!(parse_simple("top view").unwrap()[0].view.as_deref(), Some("top"));
+    }
+
+    #[test]
+    fn colors() {
+        assert_eq!(parse_color("#fff"), Some([1.0, 1.0, 1.0]));
+        assert!(parse_color("light blue").is_some());
+        assert_eq!(parse_color("dark_green"), parse_color("dark green"));
+        assert!(parse_color("plaid").is_none());
+    }
+}

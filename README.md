@@ -30,6 +30,40 @@ Add `-- --demo` to start with a sample scene.
 - Orbit, pan, and zoom; Home/Top/Front/Right views, fit, and an orthographic toggle.
 - Save/open designs as `.trd` (JSON); import STL; export binary STL (holes and hidden shapes are skipped).
 
+## AI Copilot
+
+Open it with **✨ AI Copilot** in the toolbar or **Ctrl+L**. Describe what you want ("a 50 x 30 mm name tag with a
+keyring hole", "add 4 feet under the box", "make the hole 2 mm bigger") and press Enter. The Copilot sees your
+current design and answers with editor commands (add shapes, holes, group, move, align, mirror, color, and more).
+
+- **Streaming:** the reply appears live and each command is applied the moment the model finishes writing it.
+  **Stop** cancels, and the whole answer is **one undo step**.
+- **Instant commands:** simple requests ("add a red 30mm box", "undo", "group them", "make it a hole",
+  "top view") run immediately without a model.
+- **Local models (Ollama):** the best installed builder model is picked automatically (qwen3 first). If it doesn't
+  fit in memory, the Copilot retries with the next smaller installed model and keeps using it for the session.
+  Change the model in the panel header or ⚙ settings.
+- **Cloud models (OpenRouter):** ⚙ → paste an [OpenRouter](https://openrouter.ai/keys) key (or set
+  `OPENROUTER_API_KEY`), **Save & test**, then **Browse cloud models** to pick Claude, GPT, Gemini, Qwen, DeepSeek
+  and others as the **Builder** or **Vision** model (prices, context size and 👁 vision support are shown).
+- **Pictures:** attach 1–9 PNG/JPEG pictures (📎, or drop them on the window). A vision model (local, e.g.
+  `qwen2.5vl:7b` or `llama3.2-vision`, or a cloud model) describes the parts, sizes and holes, and the builder
+  model recreates them. Several pictures are treated as views of the same object.
+
+Settings (models, Ollama host, OpenRouter key) are saved in `%APPDATA%	inkerrust\settings.json`.
+
+Recommended local setup:
+
+```powershell
+ollama pull qwen3:8b
+```
+
+```powershell
+ollama pull qwen2.5vl:7b
+```
+
+On machines with less free memory, use `qwen3:4b` instead of `qwen3:8b`.
+
 ## Controls
 
 | Action | Input |
@@ -42,6 +76,7 @@ Add `-- --demo` to start with a sample scene.
 | Hole/Solid, Drop, Fit | H, D, F |
 | Nudge | Arrows (Shift ×10; Ctrl+Up/Down raises/lowers) |
 | Undo / Redo | Ctrl+Z / Ctrl+Y |
+| AI Copilot | Ctrl+L (Enter sends, Shift+Enter new line) |
 
 ## Branding
 
@@ -65,6 +100,11 @@ python tools/make_icons.py
 ```
 src/main.rs        window setup
 src/app.rs         editor UI, tools, handles, shortcuts
+src/app/copilot_ui.rs  Copilot panel: chat, model pickers, pictures, applying commands
+src/copilot.rs     Copilot command language, prompt, streaming parser, instant commands
+src/llm.rs         model worker: Ollama + OpenRouter streaming, vision, model picking
+src/openrouter.rs  OpenRouter API client
+src/settings.rs    saved settings
 src/scene.rs       document model, shapes, grouping
 src/primitives.rs  shape geometry generators
 src/csg.rs         BSP CSG (union/subtract/intersect)
@@ -74,4 +114,6 @@ src/camera.rs      orbit camera, projection and picking math
 src/io.rs          .trd save/load, STL import/export
 ```
 
-`cargo test` checks the CSG volumes, that every primitive is closed, group/ungroup round-trips, and STL I/O.
+`cargo test` checks the CSG volumes, that every primitive is closed, group/ungroup round-trips, STL I/O, the
+Copilot command parser and executor, and the OpenRouter client (against a local mock server). With Ollama running,
+`cargo test live_ollama -- --ignored --nocapture` runs a real model end to end (set `TR_TEST_MODEL` to choose it).

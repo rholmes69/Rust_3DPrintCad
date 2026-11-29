@@ -2,12 +2,16 @@
 
 mod app;
 mod camera;
+mod copilot;
 mod csg;
 mod io;
+mod llm;
 mod mesh;
+mod openrouter;
 mod primitives;
 mod render;
 mod scene;
+mod settings;
 
 use eframe::egui;
 
