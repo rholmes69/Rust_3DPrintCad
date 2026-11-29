@@ -16,6 +16,8 @@ pub struct Settings {
     /// Cloud models the user picked, shown in the model menus.
     pub remote_models: Vec<String>,
     pub copilot_open: bool,
+    /// Check AI builds for geometry mistakes and ask the model to fix them.
+    pub review: bool,
 }
 
 impl Default for Settings {
@@ -27,6 +29,7 @@ impl Default for Settings {
             openrouter_key: String::new(),
             remote_models: Vec::new(),
             copilot_open: true,
+            review: true,
         }
     }
 }

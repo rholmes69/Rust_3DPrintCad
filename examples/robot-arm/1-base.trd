@@ -1,0 +1,456 @@
+{
+  "format": "tinkerrust-design",
+  "version": 1,
+  "doc": {
+    "shapes": [
+      {
+        "id": 8,
+        "name": "Robot Arm Base",
+        "kind": {
+          "Group": {
+            "children": [
+              {
+                "id": 1,
+                "name": "Base Plate",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  100.0,
+                  100.0,
+                  10.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.5019608,
+                  0.5019608,
+                  0.5019608
+                ],
+                "hole": false,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 2,
+                "name": "Turntable",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  0.0,
+                  0.0,
+                  10.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  50.0,
+                  50.0,
+                  40.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.15686275,
+                  0.47058824,
+                  0.9019608
+                ],
+                "hole": false,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 3,
+                "name": "Bearing Bore",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  0.0,
+                  0.0,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  22.0,
+                  22.0,
+                  52.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 4,
+                "name": "Mount Hole 1",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  28.28,
+                  28.28,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  5.0,
+                  5.0,
+                  12.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 5,
+                "name": "Mount Hole 2",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  -28.28,
+                  28.28,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  5.0,
+                  5.0,
+                  12.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 6,
+                "name": "Mount Hole 3",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  -28.28,
+                  -28.28,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  5.0,
+                  5.0,
+                  12.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 7,
+                "name": "Mount Hole 4",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  28.28,
+                  -28.28,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  5.0,
+                  5.0,
+                  12.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              }
+            ],
+            "mats": [
+              [
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.19999999,
+                0.0,
+                0.0,
+                0.0,
+                4.440892e-18,
+                1.0
+              ],
+              [
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.79999995,
+                0.0,
+                0.0,
+                0.0,
+                0.19999999,
+                1.0
+              ],
+              [
+                0.22,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.22,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.04,
+                0.0,
+                0.0,
+                0.0,
+                -0.02,
+                1.0
+              ],
+              [
+                0.049999997,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.049999997,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.24,
+                0.0,
+                0.2828,
+                0.2828,
+                -0.02,
+                1.0
+              ],
+              [
+                0.049999997,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.049999997,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.24,
+                0.0,
+                -0.2828,
+                0.2828,
+                -0.02,
+                1.0
+              ],
+              [
+                0.049999997,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.049999997,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.24,
+                0.0,
+                -0.2828,
+                -0.2828,
+                -0.02,
+                1.0
+              ],
+              [
+                0.049999997,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.049999997,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.24,
+                0.0,
+                0.2828,
+                -0.2828,
+                -0.02,
+                1.0
+              ]
+            ]
+          }
+        },
+        "pos": [
+          0.0,
+          0.0,
+          -2.220446e-16
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "size": [
+          100.0,
+          100.0,
+          50.0
+        ],
+        "mirror": [
+          false,
+          false,
+          false
+        ],
+        "color": [
+          0.5019608,
+          0.5019608,
+          0.5019608
+        ],
+        "hole": false,
+        "multicolor": true,
+        "locked": false,
+        "hidden": false
+      }
+    ],
+    "next_id": 8
+  }
+}

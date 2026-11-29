@@ -17,6 +17,13 @@ const SUGGESTIONS: &[&str] = &[
 ];
 
 #[derive(Clone, Copy, PartialEq)]
+enum LogKind {
+    Ok,
+    Err,
+    Warn,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Role {
     User,
     Ai,
@@ -26,8 +33,8 @@ enum Role {
 struct Msg {
     role: Role,
     text: String,
-    /// (ok, line) for each applied command
-    log: Vec<(bool, String)>,
+    /// one line per applied command (and check warning)
+    log: Vec<(LogKind, String)>,
     status: String,
     meta: String,
     described: Option<String>,
@@ -88,6 +95,11 @@ pub struct Copilot {
     startup_prompt: Option<String>,
     /// The auto-picked model was too big for memory this session; use this one instead.
     mem_fallback: Option<String>,
+    /// Commands applied in the current answer (for the review round).
+    turn_cmds: Vec<Command>,
+    turn_warnings: Vec<String>,
+    turn_described: Option<String>,
+    review_round: u8,
 }
 
 impl Copilot {
@@ -131,6 +143,10 @@ impl Copilot {
             history: vec![],
             startup_prompt,
             mem_fallback: None,
+            turn_cmds: vec![],
+            turn_warnings: vec![],
+            turn_described: None,
+            review_round: 0,
         }
     }
 
@@ -215,6 +231,7 @@ impl App {
                     }
                 }
                 Event::Described { model, text, secs } => {
+                    self.copilot.turn_described = Some(text.clone());
                     if let Some(m) = self.streaming_msg() {
                         m.described = Some(text);
                         m.meta = format!("picture read by {} in {secs:.0}s", llm::display_model(&model));
@@ -228,6 +245,9 @@ impl App {
                 }
                 Event::Done { model, reply, commands, secs } => {
                     self.copilot_apply_all(&commands);
+                    if self.copilot_maybe_review(&model, &reply, secs) {
+                        continue;
+                    }
                     if model != self.copilot.turn_model && self.copilot.settings.model.is_empty() {
                         // the auto-picked model didn't fit in memory: keep using the one that worked
                         self.copilot.mem_fallback = Some(model.clone());
@@ -246,7 +266,7 @@ impl App {
                         let lead = if m.meta.is_empty() { String::new() } else { format!("{} · ", m.meta) };
                         m.meta = format!("{lead}{model} · {secs:.1}s");
                         summary = m.text.clone();
-                        let ok: Vec<&str> = m.log.iter().filter(|(ok, _)| *ok).map(|(_, l)| l.as_str()).collect();
+                        let ok: Vec<&str> = m.log.iter().filter(|(k, _)| *k == LogKind::Ok).map(|(_, l)| l.as_str()).collect();
                         if !ok.is_empty() {
                             summary += &format!(" (did: {})", ok.join("; "));
                         }
@@ -262,7 +282,7 @@ impl App {
                         m.streaming = false;
                         m.status.clear();
                         m.error = !cancelled;
-                        let applied = m.log.iter().filter(|(ok, _)| *ok).count();
+                        let applied = m.log.iter().filter(|(k, _)| *k == LogKind::Ok).count();
                         m.text = if cancelled {
                             if applied > 0 {
                                 format!("Stopped. {applied} change(s) were made; Undo reverts them all.")
@@ -285,6 +305,10 @@ impl App {
 
     fn copilot_finish(&mut self) {
         self.copilot.busy = false;
+        self.copilot.turn_cmds.clear();
+        self.copilot.turn_warnings.clear();
+        self.copilot.turn_described = None;
+        self.copilot.review_round = 0;
         self.copilot.before = None;
         self.copilot.pushed = false;
         if self.copilot.history.len() > 16 {
@@ -298,15 +322,66 @@ impl App {
             if c.action == "chat" {
                 continue;
             }
-            let (ok, line) = self.copilot_apply(c);
+            let (kind, line, warnings) = self.copilot_apply(c);
+            if kind == LogKind::Ok && cp::is_mutating(&c.action) {
+                self.copilot.turn_cmds.push(c.clone());
+            }
+            self.copilot.turn_warnings.extend(warnings.iter().cloned());
             if let Some(m) = self.streaming_msg() {
-                m.log.push((ok, line));
+                m.log.push((kind, line));
+                for w in warnings {
+                    m.log.push((LogKind::Warn, w));
+                }
             }
         }
     }
 
     /// Apply one command; the first change of an answer opens its single undo step.
-    fn copilot_apply(&mut self, c: &Command) -> (bool, String) {
+    /// After an answer: if the geometry check found problems, reset the design and ask the
+    /// model once for a corrected answer (still one undo step). Returns true if a review started.
+    fn copilot_maybe_review(&mut self, model: &str, reply: &str, secs: f32) -> bool {
+        if !self.copilot.settings.review || self.copilot.review_round > 0 || self.copilot.turn_warnings.is_empty() {
+            return false;
+        }
+        let Some(before) = self.copilot.before.clone() else { return false };
+        let problems = std::mem::take(&mut self.copilot.turn_warnings);
+        let cmds = std::mem::take(&mut self.copilot.turn_cmds);
+        if let Some(m) = self.streaming_msg() {
+            if !reply.trim().is_empty() {
+                m.text = reply.to_string();
+            }
+            m.streaming = false;
+            m.status.clear();
+            m.meta = format!("{} · {secs:.1}s · checking found {} problem(s)", llm::display_model(model), problems.len());
+        }
+        // reset to before this answer; the undo entry for it is already in place
+        self.doc = before;
+        self.sel.clear();
+        self.copilot.last.clear();
+        let mut request = self.copilot.turn_prompt.clone();
+        if let Some(d) = &self.copilot.turn_described {
+            request += &format!("\n\nPicture description from the vision model:\n{d}");
+        }
+        let prompt = cp::review_prompt(&request, &cmds, &problems);
+        let mut m = Msg::new(Role::Ai, "");
+        m.streaming = true;
+        m.status = format!("Fixing {} problem(s)…", problems.len());
+        self.copilot.msgs.push(m);
+        self.copilot.review_round += 1;
+        let scene = cp::describe_scene(&self.doc, &self.sel);
+        self.copilot.client.send(Request::Chat(llm::ChatReq {
+            model: model.to_string(),
+            vision_model: None,
+            history: self.copilot.history.clone(),
+            scene,
+            prompt,
+            images: vec![],
+            fallback: None,
+        }));
+        true
+    }
+
+    fn copilot_apply(&mut self, c: &Command) -> (LogKind, String, Vec<String>) {
         if cp::is_mutating(&c.action) && !self.copilot.pushed {
             if let Some(b) = self.copilot.before.clone() {
                 self.push_undo(b);
@@ -318,8 +393,10 @@ impl App {
         self.copilot.last = last;
         match r {
             Ok((line, effect)) => {
+                let mut warnings = vec![];
                 match effect {
                     Effect::None => {}
+                    Effect::Warnings(w) => warnings = w,
                     Effect::View(v) => self.apply_view(&v),
                     Effect::Undo | Effect::Redo => {
                         if effect == Effect::Undo {
@@ -331,9 +408,9 @@ impl App {
                         self.copilot.pushed = false;
                     }
                 }
-                (true, line)
+                (LogKind::Ok, line, warnings)
             }
-            Err(e) => (false, format!("{}: {e}", c.action)),
+            Err(e) => (LogKind::Err, format!("{}: {e}", c.action), vec![]),
         }
     }
 
@@ -371,7 +448,7 @@ impl App {
                 self.copilot_apply_all(&cmds);
                 if let Some(m) = self.streaming_msg() {
                     m.streaming = false;
-                    m.text = if m.log.iter().all(|(ok, _)| *ok) { "Done.".into() } else { "I couldn't do all of that.".into() };
+                    m.text = if m.log.iter().all(|(k, _)| *k == LogKind::Ok) { "Done.".into() } else { "I couldn't do all of that.".into() };
                     m.meta = "instant · no model needed".into();
                 }
                 self.copilot_finish();
@@ -659,6 +736,14 @@ impl App {
             }
         });
         ui.weak("The key is saved in your settings file on this computer.");
+        ui.add_space(6.0);
+        if ui
+            .checkbox(&mut self.copilot.settings.review, "Check & fix AI builds")
+            .on_hover_text("After grouping, check for holes that cut nothing, buried holes and floating parts, and ask the model once to fix them")
+            .changed()
+        {
+            self.copilot.save_settings();
+        }
         if ui.toggle_value(&mut self.copilot.browse, "Browse cloud models…").clicked() && self.copilot.browse && self.copilot.remote.is_empty() && !self.copilot.remote_loading {
             self.copilot.remote_loading = true;
             self.copilot.client.send(Request::ListRemote);
@@ -784,8 +869,12 @@ impl App {
                                     ui.add(egui::Label::new(egui::RichText::new(d).size(11.0)).selectable(true).wrap());
                                 });
                         }
-                        for (ok, line) in &m.log {
-                            let (icon, col) = if *ok { ("✔", Color32::from_rgb(40, 130, 60)) } else { ("✖", Color32::from_rgb(190, 50, 40)) };
+                        for (kind, line) in &m.log {
+                            let (icon, col) = match kind {
+                                LogKind::Ok => ("✔", Color32::from_rgb(40, 130, 60)),
+                                LogKind::Err => ("✖", Color32::from_rgb(190, 50, 40)),
+                                LogKind::Warn => ("⚠", Color32::from_rgb(190, 120, 0)),
+                            };
                             ui.label(egui::RichText::new(format!("{icon} {line}")).size(11.0).color(col));
                         }
                         if !m.meta.is_empty() {

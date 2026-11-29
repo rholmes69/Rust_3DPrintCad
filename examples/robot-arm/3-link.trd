@@ -1,0 +1,514 @@
+{
+  "format": "tinkerrust-design",
+  "version": 1,
+  "doc": {
+    "shapes": [
+      {
+        "id": 9,
+        "name": "Arm Upper Link",
+        "kind": {
+          "Group": {
+            "children": [
+              {
+                "id": 1,
+                "name": "Main Bar",
+                "kind": {
+                  "Prim": {
+                    "kind": "Box",
+                    "sides": 0,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  120.0,
+                  20.0,
+                  8.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.9,
+                  0.22,
+                  0.2
+                ],
+                "hole": false,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 2,
+                "name": "Left End",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  -60.0,
+                  0.0,
+                  0.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  20.0,
+                  20.0,
+                  8.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.96,
+                  0.55,
+                  0.12
+                ],
+                "hole": false,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 3,
+                "name": "Right End",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  60.0,
+                  0.0,
+                  0.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  20.0,
+                  20.0,
+                  8.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.96,
+                  0.55,
+                  0.12
+                ],
+                "hole": false,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 4,
+                "name": "Left Pivot Hole",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  -60.0,
+                  0.0,
+                  0.0
+                ],
+                "rot": [
+                  -90.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  8.0,
+                  22.0,
+                  8.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 5,
+                "name": "Right Pivot Hole",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  60.0,
+                  0.0,
+                  0.0
+                ],
+                "rot": [
+                  -90.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  8.0,
+                  22.0,
+                  8.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 6,
+                "name": "Lightening Hole 1",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  -30.0,
+                  0.0,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  10.0,
+                  10.0,
+                  10.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 7,
+                "name": "Lightening Hole 2",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  0.0,
+                  0.0,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  10.0,
+                  10.0,
+                  10.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 8,
+                "name": "Lightening Hole 3",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  30.0,
+                  0.0,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  10.0,
+                  10.0,
+                  10.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              }
+            ],
+            "mats": [
+              [
+                0.85714287,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                5.551115e-17,
+                1.0
+              ],
+              [
+                0.14285715,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                -0.42857143,
+                0.0,
+                5.551115e-17,
+                1.0
+              ],
+              [
+                0.14285715,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.42857143,
+                0.0,
+                5.551115e-17,
+                1.0
+              ],
+              [
+                0.057142857,
+                0.0,
+                0.0,
+                0.0,
+                -0.0,
+                6.556511e-8,
+                -2.7499998,
+                0.0,
+                0.0,
+                0.39999998,
+                5.9604645e-8,
+                0.0,
+                -0.42857143,
+                0.0,
+                5.551115e-17,
+                1.0
+              ],
+              [
+                0.057142857,
+                0.0,
+                0.0,
+                0.0,
+                -0.0,
+                6.556511e-8,
+                -2.7499998,
+                0.0,
+                0.0,
+                0.39999998,
+                5.9604645e-8,
+                0.0,
+                0.42857143,
+                0.0,
+                5.551115e-17,
+                1.0
+              ],
+              [
+                0.071428575,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.25,
+                0.0,
+                -0.21428572,
+                0.0,
+                -0.125,
+                1.0
+              ],
+              [
+                0.071428575,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.25,
+                0.0,
+                0.0,
+                0.0,
+                -0.125,
+                1.0
+              ],
+              [
+                0.071428575,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.25,
+                0.0,
+                0.21428572,
+                0.0,
+                -0.125,
+                1.0
+              ]
+            ]
+          }
+        },
+        "pos": [
+          0.0,
+          0.0,
+          -4.440892e-16
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "size": [
+          140.0,
+          20.0,
+          8.0
+        ],
+        "mirror": [
+          false,
+          false,
+          false
+        ],
+        "color": [
+          0.9,
+          0.22,
+          0.2
+        ],
+        "hole": false,
+        "multicolor": true,
+        "locked": false,
+        "hidden": false
+      }
+    ],
+    "next_id": 9
+  }
+}

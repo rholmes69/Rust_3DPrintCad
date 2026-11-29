@@ -24,6 +24,9 @@ pub struct Command {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<Value>,
+    /// Centre of the whole part (alternative to `position`, which is the base centre).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub center: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +90,7 @@ pub fn command_schema() -> Value {
                         "shape": {"type": "string", "enum": SHAPES},
                         "name": {"type": "string"},
                         "position": vec3,
+                        "center": vec3,
                         "size": vec3,
                         "rotation": vec3,
                         "vector": vec3,
@@ -113,9 +117,15 @@ pub fn system_prompt(scene: &str) -> String {
 Turn the user's request into editor commands.
 
 COORDINATES: millimetres. Z is up and the workplane is z = 0. X is right, -Y is toward the viewer (front), +Y is back.
-Every shape is described by its bounding box: "position" is the CENTRE OF ITS BASE (bottom face) and "size" is
-[width x, depth y, height z]. A shape resting on the workplane has position z = 0. To stack B on A, B's position z =
-A's position z + A's height. Objects side by side: offset x by about the sum of their half widths.
+Every shape is described by its bounding box: "size" is [width x, depth y, height z] and you place it with EITHER
+"position" = the centre of its BOTTOM face, OR "center" = the centre of the whole part. A shape resting on the
+workplane has position z = 0. A part standing on top of a 6 mm plate has position z = 6 (not its middle height):
+e.g. a 50 mm tall upright on that plate: position [x,y,6] or center [x,y,31]. Objects side by side: offset x by about
+the sum of their half widths.
+ORIENTATION: round and long shapes (cylinder, cone, tube, polygon, star, ...) stand upright along Z by default. Add
+"axis": "x" or "axis": "y" to lay one along that world axis (pins, axles, horizontal holes); "size" stays in world
+axes, so a hole 8 mm wide running 70 mm along X is {{"shape":"cylinder","axis":"x","size":[70,8,8],"center":[0,0,40]}}.
+Use "center" with "axis".
 
 SHAPES: box, cylinder, sphere, cone, pyramid, roof (triangular prism, ridge along Y), wedge (ramp; tall side at -X),
 half_sphere (dome), torus (ring; size z = tube thickness), tube (hollow cylinder; ratio = wall thickness as a fraction
@@ -126,13 +136,20 @@ radius (0 = pointed).
 HOLES: any shape can be a hole ("hole": true). A hole only cuts material once it is GROUPED with the solids: add the
 solid part(s), add the hole shape(s) overlapping them, then {{"action":"group","targets":[names...],"name":"..."}}.
 Make holes extend about 1 mm past the faces they cut through (e.g. a through hole in a 4 mm plate: height 6, z = -1).
+A hole only cuts where it overlaps a solid: a hole floating in empty space does nothing, and a hole completely buried
+inside a solid only makes a hidden void. Grooves, pockets and blind holes must break through the face they cut: a
+1 mm deep groove in the top of a 6 mm thick part spans z 5 to 7 (position z = 5, height 2). A pivot hole through two
+upright side plates runs along the axis that crosses both plates and is long enough to pass through both.
+Patterns: holes on a bolt circle of DIAMETER D sit at radius D/2 (4 holes on an 80 mm bolt circle: x,y = (+-28.28,
++-28.28) or (+-40,0),(0,+-40)); check every hole lies inside the part it should cut.
 
 Respond ONLY with JSON: {{"reply": "<one short friendly sentence>", "commands": [ ... ]}}
 Each command has "action" plus only the fields it needs:
-- add: shape, name, position [x,y,z], size [x,y,z], rotation [deg x,y,z], color (name or #hex), hole, sides, ratio
+- add: shape, name, position [x,y,z] or center [x,y,z], size [x,y,z], axis x|y|z, rotation [deg x,y,z], color
+  (name or #hex), hole, sides, ratio
 - delete / select / drop (rest on the workplane) / ungroup: target
 - move: target, vector [dx,dy,dz] (relative, mm)
-- set_transform: target + absolute position and/or size and/or rotation
+- set_transform: target + absolute position (or center) and/or size and/or rotation
 - rotate: target, vector [deg x,y,z] (relative, about the object's centre)
 - scale: target, vector [fx,fy,fz] factors (or number for uniform)
 - set_color: target, color.   set_hole: target, hole (true = hole, false = solid)
@@ -563,6 +580,144 @@ pub enum Effect {
     View(String),
     Undo,
     Redo,
+    /// The command worked but the geometry check found problems.
+    Warnings(Vec<String>),
+}
+
+/// Rotation that lays a Z-up shape along a world axis, and the matching size mapping.
+fn axis_rotation(axis: &str) -> Option<Vec3> {
+    match axis.trim().to_lowercase().as_str() {
+        "x" => Some(Vec3::new(0.0, 90.0, 0.0)),
+        "y" => Some(Vec3::new(-90.0, 0.0, 0.0)),
+        "z" => Some(Vec3::ZERO),
+        _ => None,
+    }
+}
+
+/// World-axis extents -> the shape's own (local) size for a shape laid along `axis`.
+fn local_size(axis: &str, w: Vec3) -> Vec3 {
+    match axis.trim().to_lowercase().as_str() {
+        "x" => Vec3::new(w.z, w.y, w.x),
+        "y" => Vec3::new(w.x, w.z, w.y),
+        _ => w,
+    }
+}
+
+/// Base-centre position that puts the middle of `s` at `center`.
+fn pos_for_center(s: &Shape, center: Vec3) -> Vec3 {
+    center - s.quat() * Vec3::new(0.0, 0.0, s.size.z * 0.5)
+}
+
+fn world_tris(s: &Shape) -> Vec<crate::mesh::Tri> {
+    s.mesh().transformed(s.matrix()).tris.clone()
+}
+
+fn bbox_touch(a: (Vec3, Vec3), b: (Vec3, Vec3), tol: f32) -> bool {
+    (0..3).all(|k| a.0[k] <= b.1[k] + tol && b.0[k] <= a.1[k] + tol)
+}
+
+/// Geometry checks for parts about to be grouped: holes that cut nothing, holes buried
+/// inside the material (hidden voids), and solid parts that don't touch the others.
+pub fn check_parts(doc: &Document, ids: &[u64]) -> Vec<String> {
+    let parts: Vec<&Shape> = ids.iter().filter_map(|id| doc.find(*id)).filter(|s| !s.hidden).collect();
+    let solids: Vec<&Shape> = parts.iter().copied().filter(|s| !s.hole).collect();
+    let holes: Vec<&Shape> = parts.iter().copied().filter(|s| s.hole).collect();
+    let mut out = Vec::new();
+    if solids.len() >= 2 {
+        let boxes: Vec<(Vec3, Vec3)> = solids.iter().map(|s| s.world_bbox()).collect();
+        for (i, s) in solids.iter().enumerate() {
+            if !boxes.iter().enumerate().any(|(j, b)| j != i && bbox_touch(boxes[i], *b, 0.05)) {
+                let (mn, mx) = boxes[i];
+                out.push(format!(
+                    "solid \"{}\" (x {:.1}..{:.1}, y {:.1}..{:.1}, z {:.1}..{:.1}) doesn't touch any other solid part, so it would float or print separately",
+                    s.name, mn.x, mx.x, mn.y, mx.y, mn.z, mx.z
+                ));
+            }
+        }
+    }
+    if holes.is_empty() || solids.is_empty() {
+        return out;
+    }
+    let solid_tris: Vec<Vec<crate::mesh::Tri>> = solids.iter().map(|s| world_tris(s)).collect();
+    let hole_tris: Vec<Vec<crate::mesh::Tri>> = holes.iter().map(|s| world_tris(s)).collect();
+    // (hole volume, volume of the hole that overlaps solid material)
+    let vols: Vec<(f32, f32)> = crate::csg::run_big_stack(move || {
+        let mut all = Vec::new();
+        for t in solid_tris {
+            all = crate::csg::union(all, crate::csg::from_tris(&t));
+        }
+        hole_tris
+            .iter()
+            .map(|t| {
+                let hv = crate::mesh::Mesh::new(t.clone()).volume();
+                let inter = crate::csg::intersect(crate::csg::from_tris(t), all.clone());
+                (hv, crate::mesh::Mesh::new(crate::csg::to_tris(&inter)).volume())
+            })
+            .collect()
+    });
+    let fmt_box = |(mn, mx): (Vec3, Vec3)| format!("x {:.1}..{:.1}, y {:.1}..{:.1}, z {:.1}..{:.1}", mn.x, mx.x, mn.y, mx.y, mn.z, mx.z);
+    const AXES: [&str; 3] = ["X", "Y", "Z"];
+    let mut missed = false;
+    for (h, (hv, iv)) in holes.iter().zip(vols) {
+        let hb = h.world_bbox();
+        let at = fmt_box(hb);
+        let dir = dominant_axis(h.quat() * Vec3::Z);
+        if iv < (hv * 0.005).max(0.01) {
+            missed = true;
+            out.push(format!(
+                "hole \"{}\" ({at}, its axis runs along {}) doesn't overlap any solid part, so it cuts nothing; move it or change its axis so it crosses the part(s) it should cut",
+                h.name, AXES[dir]
+            ));
+        } else if iv > hv * 0.985 {
+            let mut msg = format!(
+                "hole \"{}\" ({at}, its axis runs along {}) is completely buried inside the material, so it only makes a hidden internal void; it must break through the surface it should cut",
+                h.name, AXES[dir]
+            );
+            // the usual cause: a hole meant to go through a part's thickness laid along the wrong axis
+            if let Some(host) = solids.iter().find(|s| bbox_touch(s.world_bbox(), hb, 0.0)) {
+                let (mn, mx) = host.world_bbox();
+                let ext = mx - mn;
+                let thin = (0..3).min_by(|a, b| ext[*a].total_cmp(&ext[*b])).unwrap_or(2);
+                if thin != dir {
+                    msg += &format!(
+                        ". \"{}\" is thinnest along {} ({:.1} mm), so a hole through it should run along {} ({})",
+                        host.name,
+                        AXES[thin],
+                        ext[thin],
+                        AXES[thin],
+                        if thin == 2 { "the default upright axis: no axis field".to_string() } else { format!("\"axis\": \"{}\"", AXES[thin].to_lowercase()) }
+                    );
+                }
+            }
+            out.push(msg);
+        }
+    }
+    if missed {
+        let list: Vec<String> = solids.iter().map(|s| format!("\"{}\" {}", s.name, fmt_box(s.world_bbox()))).collect();
+        out.push(format!("for reference, the solid parts are: {}", list.join("; ")));
+    }
+    out
+}
+
+/// Index of the world axis a direction mostly points along.
+fn dominant_axis(v: Vec3) -> usize {
+    let a = v.abs();
+    if a.x >= a.y && a.x >= a.z {
+        0
+    } else if a.y >= a.z {
+        1
+    } else {
+        2
+    }
+}
+
+/// Follow-up request asking the model to correct its own answer.
+pub fn review_prompt(request: &str, commands: &[Command], problems: &[String]) -> String {
+    let prev = serde_json::to_string(&json!({ "commands": commands })).unwrap_or_default();
+    format!(
+        "{request}\n\nYour previous answer was:\n{prev}\n\nChecking the built geometry found these problems:\n- {}\n\nThe design has been reset to how it was before that answer. Send a corrected, COMPLETE answer (all the commands again, with the mistakes fixed).",
+        problems.join("\n- ")
+    )
 }
 
 /// Does this action change the document? (Those start the Copilot's undo step.)
@@ -688,16 +843,29 @@ pub fn apply(doc: &mut Document, sel: &mut Vec<u64>, last: &mut Vec<u64>, c: &Co
             }
             s.invalidate();
             s.ensure_mesh();
+            let axis = c.axis.as_deref().filter(|a| axis_rotation(a).is_some());
             if let Some(sz) = vec3(&c.size, f32::NAN) {
                 // a 2-element size keeps the default height
                 let z = if sz.z.is_nan() { s.size.z } else { sz.z };
-                s.size = Vec3::new(sz.x, sz.y, z).max(Vec3::splat(0.05));
-            }
-            if let Some(p) = vec3(&c.position, 0.0).or_else(|| vec3(&c.vector, 0.0)) {
-                s.pos = p;
+                let w = Vec3::new(sz.x, sz.y, z);
+                s.size = match axis {
+                    Some(a) => local_size(a, w),
+                    None => w,
+                }
+                .max(Vec3::splat(0.05));
+            } else if let Some(a) = axis {
+                // default-size shape laid down: keep its proportions in world axes
+                s.size = local_size(a, s.size);
             }
             if let Some(r) = vec3(&c.rotation, 0.0) {
                 s.rot = r;
+            } else if let Some(r) = axis.and_then(axis_rotation) {
+                s.rot = r;
+            }
+            if let Some(ctr) = vec3(&c.center, 0.0) {
+                s.pos = pos_for_center(&s, ctr);
+            } else if let Some(p) = vec3(&c.position, 0.0).or_else(|| vec3(&c.vector, 0.0)) {
+                s.pos = p;
             }
             let base = given_name.unwrap_or_else(|| {
                 let mut n = s.name.clone();
@@ -758,6 +926,9 @@ pub fn apply(doc: &mut Document, sel: &mut Vec<u64>, last: &mut Vec<u64>, c: &Co
                     }
                     if let Some(r) = vec3(&c.rotation, 0.0) {
                         s.rot = r;
+                    }
+                    if let Some(ctr) = vec3(&c.center, 0.0) {
+                        s.pos = pos_for_center(s, ctr);
                     }
                 }
             }
@@ -876,6 +1047,7 @@ pub fn apply(doc: &mut Document, sel: &mut Vec<u64>, last: &mut Vec<u64>, c: &Co
                 return Err(format!("group needs at least two objects (got {})", names(doc, &ids)));
             }
             let n = names(doc, &ids);
+            let warnings = check_parts(doc, &ids);
             let gid = doc.group(&ids).ok_or("could not group")?;
             let gname = unique_name(doc, c.name.as_deref().unwrap_or("Group"), Some(gid));
             if let Some(g) = doc.find_mut(gid) {
@@ -887,7 +1059,8 @@ pub fn apply(doc: &mut Document, sel: &mut Vec<u64>, last: &mut Vec<u64>, c: &Co
             }
             *last = vec![gid];
             *sel = vec![gid];
-            (format!("grouped {n} into \"{gname}\""), Effect::None)
+            let effect = if warnings.is_empty() { Effect::None } else { Effect::Warnings(warnings) };
+            (format!("grouped {n} into \"{gname}\""), effect)
         }
         "ungroup" => {
             let ids = targets(doc, sel, last, c)?;
@@ -1048,6 +1221,83 @@ mod tests {
         let vol = g.mesh().transformed(g.matrix()).volume();
         assert!(vol < 60.0 * 30.0 * 3.0 - 40.0, "hole was not cut: {vol}");
         assert_eq!(resolve(&doc, &[], &[], "group").unwrap().len(), 1);
+    }
+
+    fn group_warnings(json: &str) -> (Document, Vec<String>) {
+        let (_, cmds) = parse_ai_content(json).unwrap();
+        let mut doc = Document::default();
+        let (mut sel, mut last) = (vec![], vec![]);
+        let mut warnings = vec![];
+        for c in &cmds {
+            if let (_, Effect::Warnings(w)) = apply(&mut doc, &mut sel, &mut last, c).unwrap() {
+                warnings.extend(w);
+            }
+        }
+        (doc, warnings)
+    }
+
+    #[test]
+    fn checks_catch_real_robot_arm_mistakes() {
+        // shoulder bracket: uprights float 22 mm above the base, pivot hole points up through empty space
+        let (_, w) = group_warnings(r#"{"commands":[
+            {"action":"add","shape":"box","name":"Base Plate","position":[0,0,0],"size":[60,40,6]},
+            {"action":"add","shape":"box","name":"Left Upright","position":[-27,0,28],"size":[6,40,50]},
+            {"action":"add","shape":"box","name":"Right Upright","position":[27,0,28],"size":[6,40,50]},
+            {"action":"add","shape":"cylinder","name":"Pivot Hole","position":[0,0,46],"size":[8,8,10],"hole":true},
+            {"action":"group","targets":["Base Plate","Left Upright","Right Upright","Pivot Hole"]}]}"#);
+        assert!(w.iter().filter(|x| x.contains("doesn't touch")).count() == 3, "{w:?}");
+        assert!(w.iter().any(|x| x.contains("Pivot Hole") && x.contains("cuts nothing")), "{w:?}");
+        // gripper finger: grooves buried inside the finger
+        let (_, w) = group_warnings(r#"{"commands":[
+            {"action":"add","shape":"box","name":"Finger Body","position":[0,0,0],"size":[60,12,6]},
+            {"action":"add","shape":"box","name":"Groove 1","position":[15,0,2.5],"size":[12,12,1],"hole":true},
+            {"action":"group","targets":["Finger Body","Groove 1"]}]}"#);
+        assert!(w.iter().any(|x| x.contains("Groove 1") && x.contains("buried")), "{w:?}");
+        // a pivot hole laid along X inside a flat finger gets a hint to run it along Z
+        let (_, w) = group_warnings(r#"{"commands":[
+            {"action":"add","shape":"box","name":"Finger Body","position":[0,0,0],"size":[60,12,6]},
+            {"action":"add","shape":"cylinder","name":"Pivot Hole","axis":"x","center":[-24,0,3],"size":[12,4,4],"hole":true},
+            {"action":"group","targets":["Finger Body","Pivot Hole"]}]}"#);
+        assert!(w.iter().any(|x| x.contains("thinnest along Z") && x.contains("no axis field")), "{w:?}");
+        // base: mounting holes outside the 100 mm disc
+        let (_, w) = group_warnings(r#"{"commands":[
+            {"action":"add","shape":"cylinder","name":"Base Plate","position":[0,0,0],"size":[100,100,10]},
+            {"action":"add","shape":"cylinder","name":"Mount Hole 1","position":[40,40,-1],"size":[5,5,12],"hole":true},
+            {"action":"add","shape":"cylinder","name":"Mount Hole 2","position":[28.28,-28.28,-1],"size":[5,5,12],"hole":true},
+            {"action":"group","targets":["Base Plate","Mount Hole 1","Mount Hole 2"]}]}"#);
+        assert_eq!(w.iter().filter(|x| x.starts_with("hole")).count(), 1, "{w:?}");
+        assert!(w[0].contains("Mount Hole 1"));
+        assert!(w.last().unwrap().contains("the solid parts are"), "{w:?}");
+        // the servo mount Haiku got right raises nothing
+        let (doc, w) = group_warnings(r#"{"commands":[
+            {"action":"add","shape":"box","name":"Servo Plate","position":[0,0,0],"size":[56,30,4]},
+            {"action":"add","shape":"box","name":"Servo Cutout","position":[0,0,-1],"size":[41,20.5,6],"hole":true},
+            {"action":"add","shape":"cylinder","name":"Screw Hole 1","position":[-24.5,-5,-1],"size":[3,3,6],"hole":true},
+            {"action":"group","targets":["Servo Plate","Servo Cutout","Screw Hole 1"]}]}"#);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(doc.shapes.len(), 1);
+    }
+
+    #[test]
+    fn axis_and_center_place_horizontal_holes() {
+        // a correct clevis: uprights on the 60 mm edges, pivot hole along Y through both
+        let (doc, w) = group_warnings(r#"{"commands":[
+            {"action":"add","shape":"box","name":"Base","position":[0,0,0],"size":[60,40,6]},
+            {"action":"add","shape":"box","name":"Front","position":[0,-17,6],"size":[60,6,50]},
+            {"action":"add","shape":"box","name":"Back","position":[0,17,6],"size":[60,6,50]},
+            {"action":"add","shape":"cylinder","name":"Pivot","axis":"y","center":[0,0,46],"size":[8,50,8],"hole":true},
+            {"action":"group","targets":["Base","Front","Back","Pivot"]}]}"#);
+        assert!(w.is_empty(), "{w:?}");
+        let g = &doc.shapes[0];
+        let (mn, mx) = g.world_bbox();
+        assert!((mn - Vec3::new(-30.0, -20.0, 0.0)).length() < 0.01 && (mx - Vec3::new(30.0, 20.0, 56.0)).length() < 0.01, "{mn} {mx}");
+        let vol = g.mesh().transformed(g.matrix()).volume();
+        let expect = 60.0 * 40.0 * 6.0 + 2.0 * 60.0 * 6.0 * 50.0 - 2.0 * std::f32::consts::PI * 16.0 * 6.0;
+        assert!((vol - expect).abs() / expect < 0.01, "{vol} vs {expect}");
+        // axis x: size stays in world axes and center is the middle
+        let (doc, _) = group_warnings(r#"{"commands":[{"action":"add","shape":"cylinder","name":"Axle","axis":"x","center":[10,0,20],"size":[70,8,8]}]}"#);
+        let (mn, mx) = doc.shapes[0].world_bbox();
+        assert!((mn - Vec3::new(-25.0, -4.0, 16.0)).length() < 0.05 && (mx - Vec3::new(45.0, 4.0, 24.0)).length() < 0.05, "{mn} {mx}");
     }
 
     #[test]

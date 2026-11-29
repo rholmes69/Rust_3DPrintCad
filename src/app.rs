@@ -215,6 +215,30 @@ impl App {
         if std::env::args().any(|a| a == "--demo") {
             app.load_demo();
         }
+        // `tinkerrust design.trd` (also how Explorer's "Open with" passes files)
+        let mut skip = false;
+        for a in std::env::args().skip(1) {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if a == "--copilot" || a == "--copilot-model" {
+                skip = true;
+                continue;
+            }
+            if a.to_lowercase().ends_with(".trd") {
+                let p = PathBuf::from(&a);
+                match io::load(&p) {
+                    Ok(d) => {
+                        app.doc = d;
+                        app.status = format!("Opened {}", p.display());
+                        app.path = Some(p);
+                        app.fit_view();
+                    }
+                    Err(e) => app.status = format!("Open failed: {e}"),
+                }
+            }
+        }
         app
     }
 

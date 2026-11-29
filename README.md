@@ -38,6 +38,9 @@ current design and answers with editor commands (add shapes, holes, group, move,
 
 - **Streaming:** the reply appears live and each command is applied the moment the model finishes writing it.
   **Stop** cancels, and the whole answer is **one undo step**.
+- **Check & fix:** when the AI groups parts, the real geometry is checked for holes that cut nothing, holes buried
+  inside the material and parts that float apart. If it finds any, the design is reset and the model gets one
+  chance to send a corrected answer, still as one undo step (⚙ → "Check & fix AI builds").
 - **Instant commands:** simple requests ("add a red 30mm box", "undo", "group them", "make it a hole",
   "top view") run immediately without a model.
 - **Local models (Ollama):** the best installed builder model is picked automatically (qwen3 first). If it doesn't
@@ -49,6 +52,9 @@ current design and answers with editor commands (add shapes, holes, group, move,
 - **Pictures:** attach 1–9 PNG/JPEG pictures (📎, or drop them on the window). A vision model (local, e.g.
   `qwen2.5vl:7b` or `llama3.2-vision`, or a cloud model) describes the parts, sizes and holes, and the builder
   model recreates them. Several pictures are treated as views of the same object.
+
+`examples/robot-arm/` has five parts (base, shoulder clevis, link, servo mount, gripper finger) built by Claude
+Haiku 4.5 through the Copilot; open them with File ▸ Open or `tinkerrust examplesobot-arm-base.trd`.
 
 Settings (models, Ollama host, OpenRouter key) are saved in `%APPDATA%	inkerrust\settings.json`.
 

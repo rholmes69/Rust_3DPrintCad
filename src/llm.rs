@@ -500,39 +500,65 @@ mod tests {
     }
 
     /// Talks to a real local Ollama: `cargo test live_ollama -- --ignored --nocapture`
+    /// Talks to a real model (local Ollama by default, or TR_TEST_MODEL=openrouter:...):
+    /// `cargo test live_ollama -- --ignored --nocapture`. Runs the same check-and-fix round as the app.
     #[test]
     #[ignore]
     fn live_ollama_builds_a_plate() {
         use crate::scene::Document;
         let host = "http://127.0.0.1:11434".to_string();
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
-        let models = list_local(&agent, &host).expect("ollama running");
+        let models = list_local(&agent, &host).unwrap_or_default();
         let model = std::env::var("TR_TEST_MODEL").ok().or_else(|| pick_builder(&models)).expect("a builder model");
-        let (tx, rx) = channel();
-        let t = Instant::now();
-        let req = ChatReq {
-            model: model.clone(),
-            vision_model: None,
-            history: vec![],
-            scene: "(empty workplane)".into(),
-            prompt: "a 60 x 30 mm red name tag 3 mm thick with a 5 mm keyring hole near the left end".into(),
-            images: vec![],
-            fallback: pick_smaller(&models, &model),
-        };
-        let ev = run_chat(&agent, &host, req, &tx, &|| {}, &AtomicBool::new(false));
-        let mut cmds: Vec<Command> = rx.try_iter().filter_map(|e| if let Event::Delta { commands, .. } = e { Some(commands) } else { None }).flatten().collect();
-        let Event::Done { reply, commands, model, .. } = ev else { panic!("{ev:?}") };
-        cmds.extend(commands);
-        println!("{model} in {:.1}s: {reply}", t.elapsed().as_secs_f32());
+        let request = std::env::var("TR_TEST_PROMPT")
+            .unwrap_or_else(|_| "a 60 x 30 mm red name tag 3 mm thick with a 5 mm keyring hole near the left end".into());
+        let mut prompt = request.clone();
         let mut doc = Document::default();
-        let (mut sel, mut last) = (vec![], vec![]);
-        for c in &cmds {
-            println!("  {} -> {:?}", serde_json::to_string(c).unwrap(), copilot::apply(&mut doc, &mut sel, &mut last, c).map(|r| r.0));
+        for round in 0..2 {
+            let (tx, rx) = channel();
+            let t = Instant::now();
+            let req = ChatReq {
+                model: model.clone(),
+                vision_model: None,
+                history: vec![],
+                scene: copilot::describe_scene(&doc, &[]),
+                prompt: prompt.clone(),
+                images: vec![],
+                fallback: pick_smaller(&models, &model),
+            };
+            let ev = run_chat(&agent, &host, req, &tx, &|| {}, &AtomicBool::new(false));
+            let mut cmds: Vec<Command> = rx.try_iter().filter_map(|e| if let Event::Delta { commands, .. } = e { Some(commands) } else { None }).flatten().collect();
+            let Event::Done { reply, commands, model, .. } = ev else { panic!("{ev:?}") };
+            cmds.extend(commands);
+            println!("[round {round}] {model} in {:.1}s: {reply}", t.elapsed().as_secs_f32());
+            doc = Document::default();
+            let (mut sel, mut last) = (vec![], vec![]);
+            let mut warnings = vec![];
+            for c in &cmds {
+                let r = copilot::apply(&mut doc, &mut sel, &mut last, c);
+                println!("  {} -> {:?}", serde_json::to_string(c).unwrap(), r.as_ref().map(|r| &r.0));
+                if let Ok((_, copilot::Effect::Warnings(w))) = r {
+                    warnings.extend(w);
+                }
+            }
+            for w in &warnings {
+                println!("  WARNING {w}");
+            }
+            if warnings.is_empty() || round == 1 {
+                break;
+            }
+            prompt = copilot::review_prompt(&request, &cmds, &warnings);
         }
         for s in &doc.shapes {
             let v = s.mesh().transformed(s.matrix()).volume();
-            println!("  result \"{}\": size {:?}, volume {v:.1} mm3", s.name, s.size);
+            let (mn, mx) = s.world_bbox();
+            println!("  result \"{}\": bbox {:?}..{:?}, volume {v:.1} mm3", s.name, mn, mx);
         }
         assert!(!doc.shapes.is_empty());
+        // TR_TEST_SAVE=path.trd keeps the result to open in the app
+        if let Ok(p) = std::env::var("TR_TEST_SAVE") {
+            crate::io::save(std::path::Path::new(&p), &doc).unwrap();
+            println!("  saved {p}");
+        }
     }
 }

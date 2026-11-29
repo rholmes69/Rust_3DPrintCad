@@ -1,0 +1,398 @@
+{
+  "format": "tinkerrust-design",
+  "version": 1,
+  "doc": {
+    "shapes": [
+      {
+        "id": 7,
+        "name": "Servo Mount",
+        "kind": {
+          "Group": {
+            "children": [
+              {
+                "id": 1,
+                "name": "Servo Plate",
+                "kind": {
+                  "Prim": {
+                    "kind": "Box",
+                    "sides": 0,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  56.0,
+                  30.0,
+                  4.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.15686275,
+                  0.47058824,
+                  0.9019608
+                ],
+                "hole": false,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 2,
+                "name": "Servo Cutout",
+                "kind": {
+                  "Prim": {
+                    "kind": "Box",
+                    "sides": 0,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  0.0,
+                  0.0,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  41.0,
+                  20.5,
+                  6.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 3,
+                "name": "Screw Hole 1",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  -24.5,
+                  -5.0,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  3.0,
+                  3.0,
+                  6.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 4,
+                "name": "Screw Hole 2",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  24.5,
+                  -5.0,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  3.0,
+                  3.0,
+                  6.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 5,
+                "name": "Screw Hole 3",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  -24.5,
+                  5.0,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  3.0,
+                  3.0,
+                  6.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 6,
+                "name": "Screw Hole 4",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  24.5,
+                  5.0,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  3.0,
+                  3.0,
+                  6.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              }
+            ],
+            "mats": [
+              [
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                1.3877788e-16,
+                1.0
+              ],
+              [
+                0.73214287,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.6833334,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.5,
+                0.0,
+                0.0,
+                0.0,
+                -0.25,
+                1.0
+              ],
+              [
+                0.053571433,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.10000001,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.5,
+                0.0,
+                -0.43750003,
+                -0.16666667,
+                -0.25,
+                1.0
+              ],
+              [
+                0.053571433,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.10000001,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.5,
+                0.0,
+                0.43750003,
+                -0.16666667,
+                -0.25,
+                1.0
+              ],
+              [
+                0.053571433,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.10000001,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.5,
+                0.0,
+                -0.43750003,
+                0.16666667,
+                -0.25,
+                1.0
+              ],
+              [
+                0.053571433,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.10000001,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.5,
+                0.0,
+                0.43750003,
+                0.16666667,
+                -0.25,
+                1.0
+              ]
+            ]
+          }
+        },
+        "pos": [
+          0.0,
+          0.0,
+          -5.551115e-16
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "size": [
+          56.0,
+          30.0,
+          4.0
+        ],
+        "mirror": [
+          false,
+          false,
+          false
+        ],
+        "color": [
+          0.15686275,
+          0.47058824,
+          0.9019608
+        ],
+        "hole": false,
+        "multicolor": false,
+        "locked": false,
+        "hidden": false
+      }
+    ],
+    "next_id": 7
+  }
+}

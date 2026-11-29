@@ -1,0 +1,398 @@
+{
+  "format": "tinkerrust-design",
+  "version": 1,
+  "doc": {
+    "shapes": [
+      {
+        "id": 7,
+        "name": "Gripper Finger",
+        "kind": {
+          "Group": {
+            "children": [
+              {
+                "id": 1,
+                "name": "Finger Body",
+                "kind": {
+                  "Prim": {
+                    "kind": "Box",
+                    "sides": 0,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  60.0,
+                  12.0,
+                  6.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.5019608,
+                  0.5019608,
+                  0.5019608
+                ],
+                "hole": false,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 2,
+                "name": "Tapered Tip",
+                "kind": {
+                  "Prim": {
+                    "kind": "Wedge",
+                    "sides": 0,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  30.0,
+                  0.0,
+                  0.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  15.0,
+                  12.0,
+                  6.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.5019608,
+                  0.5019608,
+                  0.5019608
+                ],
+                "hole": false,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 3,
+                "name": "Pivot Hole",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  -24.0,
+                  0.0,
+                  -1.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  4.0,
+                  4.0,
+                  8.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 4,
+                "name": "Groove 1",
+                "kind": {
+                  "Prim": {
+                    "kind": "Box",
+                    "sides": 0,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  15.0,
+                  0.0,
+                  5.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  8.0,
+                  12.0,
+                  2.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 5,
+                "name": "Groove 2",
+                "kind": {
+                  "Prim": {
+                    "kind": "Box",
+                    "sides": 0,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  22.0,
+                  0.0,
+                  5.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  8.0,
+                  12.0,
+                  2.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 6,
+                "name": "Groove 3",
+                "kind": {
+                  "Prim": {
+                    "kind": "Box",
+                    "sides": 0,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  29.0,
+                  0.0,
+                  5.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  8.0,
+                  12.0,
+                  2.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              }
+            ],
+            "mats": [
+              [
+                0.8888889,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                -0.055555556,
+                0.0,
+                3.7007435e-17,
+                1.0
+              ],
+              [
+                0.22222222,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.3888889,
+                0.0,
+                3.7007435e-17,
+                1.0
+              ],
+              [
+                0.05925926,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.33333334,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.3333334,
+                0.0,
+                -0.4111111,
+                0.0,
+                -0.16666667,
+                1.0
+              ],
+              [
+                0.11851852,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.33333334,
+                0.0,
+                0.16666667,
+                0.0,
+                0.8333334,
+                1.0
+              ],
+              [
+                0.11851852,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.33333334,
+                0.0,
+                0.27037036,
+                0.0,
+                0.8333334,
+                1.0
+              ],
+              [
+                0.11851852,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.33333334,
+                0.0,
+                0.37407407,
+                0.0,
+                0.8333334,
+                1.0
+              ]
+            ]
+          }
+        },
+        "pos": [
+          3.75,
+          0.0,
+          -2.220446e-16
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "size": [
+          67.5,
+          12.0,
+          6.0
+        ],
+        "mirror": [
+          false,
+          false,
+          false
+        ],
+        "color": [
+          0.5019608,
+          0.5019608,
+          0.5019608
+        ],
+        "hole": false,
+        "multicolor": false,
+        "locked": false,
+        "hidden": false
+      }
+    ],
+    "next_id": 7
+  }
+}

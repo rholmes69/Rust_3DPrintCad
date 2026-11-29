@@ -1,0 +1,282 @@
+{
+  "format": "tinkerrust-design",
+  "version": 1,
+  "doc": {
+    "shapes": [
+      {
+        "id": 5,
+        "name": "Clevis Bracket",
+        "kind": {
+          "Group": {
+            "children": [
+              {
+                "id": 1,
+                "name": "Base Plate",
+                "kind": {
+                  "Prim": {
+                    "kind": "Box",
+                    "sides": 0,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  60.0,
+                  40.0,
+                  6.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.5019608,
+                  0.5019608,
+                  0.5019608
+                ],
+                "hole": false,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 2,
+                "name": "Left Upright",
+                "kind": {
+                  "Prim": {
+                    "kind": "Box",
+                    "sides": 0,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  -27.0,
+                  0.0,
+                  6.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  6.0,
+                  40.0,
+                  50.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.5019608,
+                  0.5019608,
+                  0.5019608
+                ],
+                "hole": false,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 3,
+                "name": "Right Upright",
+                "kind": {
+                  "Prim": {
+                    "kind": "Box",
+                    "sides": 0,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  27.0,
+                  0.0,
+                  6.0
+                ],
+                "rot": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "size": [
+                  6.0,
+                  40.0,
+                  50.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.5019608,
+                  0.5019608,
+                  0.5019608
+                ],
+                "hole": false,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              },
+              {
+                "id": 4,
+                "name": "Pivot Hole",
+                "kind": {
+                  "Prim": {
+                    "kind": "Cylinder",
+                    "sides": 32,
+                    "ratio": 0.0
+                  }
+                },
+                "pos": [
+                  -30.0,
+                  0.0,
+                  46.0
+                ],
+                "rot": [
+                  0.0,
+                  90.0,
+                  0.0
+                ],
+                "size": [
+                  8.0,
+                  8.0,
+                  60.0
+                ],
+                "mirror": [
+                  false,
+                  false,
+                  false
+                ],
+                "color": [
+                  0.6,
+                  0.6,
+                  0.6
+                ],
+                "hole": true,
+                "multicolor": false,
+                "locked": false,
+                "hidden": false
+              }
+            ],
+            "mats": [
+              [
+                0.99999994,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.10714285,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              [
+                0.099999994,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.8928571,
+                0.0,
+                -0.45,
+                0.0,
+                0.10714285,
+                1.0
+              ],
+              [
+                0.099999994,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.8928571,
+                0.0,
+                0.45,
+                0.0,
+                0.10714285,
+                1.0
+              ],
+              [
+                7.9472855e-9,
+                0.0,
+                -0.14285712,
+                0.0,
+                0.0,
+                0.2,
+                0.0,
+                0.0,
+                0.9999999,
+                0.0,
+                6.386212e-8,
+                0.0,
+                -0.49999997,
+                0.0,
+                0.82142854,
+                1.0
+              ]
+            ]
+          }
+        },
+        "pos": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "size": [
+          60.0,
+          40.0,
+          56.0
+        ],
+        "mirror": [
+          false,
+          false,
+          false
+        ],
+        "color": [
+          0.5019608,
+          0.5019608,
+          0.5019608
+        ],
+        "hole": false,
+        "multicolor": false,
+        "locked": false,
+        "hidden": false
+      }
+    ],
+    "next_id": 5
+  }
+}
