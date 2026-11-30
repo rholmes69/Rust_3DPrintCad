@@ -545,10 +545,11 @@ impl App {
                 },
                 "trd" => {
                     if let Some(p) = &f.path {
-                        match io::load(p) {
-                            Ok(d) => {
+                        match io::load_with_versions(p) {
+                            Ok((d, v)) => {
                                 self.checkpoint();
                                 self.doc = d;
+                                self.versions = v;
                                 self.sel.clear();
                                 self.path = Some(p.clone());
                                 self.dirty = false;

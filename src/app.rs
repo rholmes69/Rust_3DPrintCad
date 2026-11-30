@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 mod copilot_ui;
+mod library_ui;
 mod print_ui;
 mod tools;
 
@@ -204,6 +205,9 @@ pub struct App {
     /// Sketch tool points (workplane-local mm).
     sketch: Vec<[f32; 2]>,
     print: print_ui::PrintState,
+    /// Named versions saved inside the design file.
+    versions: Vec<io::Version>,
+    lib: library_ui::LibState,
 }
 
 impl App {
@@ -241,6 +245,8 @@ impl App {
             guides: Vec::new(),
             sketch: Vec::new(),
             print: Default::default(),
+            versions: Vec::new(),
+            lib: Default::default(),
         };
         if let Some(p) = crate::print::printer(&app.copilot.settings.printer) {
             app.grid_half = p.bed[0].max(p.bed[1]) / 2.0;
@@ -261,9 +267,10 @@ impl App {
             }
             if a.to_lowercase().ends_with(".trd") {
                 let p = PathBuf::from(&a);
-                match io::load(&p) {
-                    Ok(d) => {
+                match io::load_with_versions(&p) {
+                    Ok((d, v)) => {
                         app.doc = d;
+                        app.versions = v;
                         app.status = format!("Opened {}", p.display());
                         app.path = Some(p);
                         app.fit_view();
@@ -656,6 +663,7 @@ impl App {
     fn new_doc(&mut self) {
         self.checkpoint();
         self.doc = Document::default();
+        self.versions.clear();
         self.sel.clear();
         self.path = None;
         self.dirty = false;
@@ -669,10 +677,11 @@ impl App {
         else {
             return;
         };
-        match io::load(&p) {
-            Ok(d) => {
+        match io::load_with_versions(&p) {
+            Ok((d, v)) => {
                 self.checkpoint();
                 self.doc = d;
+                self.versions = v;
                 self.sel.clear();
                 self.status = format!("Opened {}", p.display());
                 self.path = Some(p);
@@ -697,8 +706,9 @@ impl App {
                 p
             }
         };
-        match io::save(&path, &self.doc) {
+        match io::save_with_versions(&path, &self.doc, &self.versions) {
             Ok(()) => {
+                self.clear_autosave();
                 self.status = format!("Saved {}", path.display());
                 self.path = Some(path);
                 self.dirty = false;
@@ -1372,6 +1382,7 @@ impl App {
             }
         });
         ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(cb) });
+        self.lib.view_rect = rect;
 
         let handles = self.compute_handles(&view);
         let painter = ui.painter_at(rect);
@@ -1575,6 +1586,7 @@ impl App {
                     if item(ui, "New", "Ctrl+N") {
                         self.new_doc();
                     }
+                    ui.menu_button("New from template", |ui| self.templates_menu(ui));
                     if item(ui, "Open...", "Ctrl+O") {
                         self.open();
                     }
@@ -1583,6 +1595,9 @@ impl App {
                     }
                     if item(ui, "Save As...", "Ctrl+Shift+S") {
                         self.save(true);
+                    }
+                    if item(ui, "Versions...", "") {
+                        self.lib.versions_open = true;
                     }
                     ui.separator();
                     if item(ui, "Import STL...", "") {
@@ -1593,6 +1608,13 @@ impl App {
                     }
                     if item(ui, "Export STL...", "Ctrl+E") {
                         self.export_stl();
+                    }
+                    if item(ui, "Export 3MF...", "") {
+                        self.export_3mf();
+                    }
+                    if item(ui, "Export share bundle...", "") {
+                        let ctx = ui.ctx().clone();
+                        self.export_share_bundle(&ctx);
                     }
                     ui.separator();
                     if item(ui, "Quit", "") {
@@ -1847,6 +1869,8 @@ impl App {
             if let Some(g) = gen_pick {
                 self.add_generator(g);
             }
+            ui.add_space(4.0);
+            self.library_palette(ui);
             ui.add_space(8.0);
             ui.separator();
             ui.heading("Objects");
@@ -2354,12 +2378,27 @@ Keys
   Ctrl+L: AI Copilot (drop pictures on it)";
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // unsaved work stays recoverable; a clean design leaves nothing behind
+        if self.dirty && !self.doc.shapes.is_empty() && self.lib.recover.is_none() {
+            let p = library_ui::autosave_path();
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = io::save_with_versions(&p, &self.doc, &self.versions);
+        } else {
+            self.clear_autosave();
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.doc.ensure_meshes();
         if !ctx.input(|i| i.pointer.any_down()) && ctx.memory(|m| m.focused().is_none()) {
             self.inspector_editing = false;
         }
         self.copilot_poll();
+        self.handle_screenshots(ctx);
+        self.autosave_tick();
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
 
@@ -2382,6 +2421,9 @@ impl eframe::App for App {
         self.copilot_panel(ctx);
         self.inspector(ctx);
         self.print_check_window(ctx);
+        self.recovery_window(ctx);
+        self.versions_window(ctx);
+        self.save_to_library_window(ctx);
         self.doc.ensure_meshes();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)

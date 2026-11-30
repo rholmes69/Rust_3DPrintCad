@@ -13,15 +13,41 @@ struct FileFmt {
     format: String,
     version: u32,
     doc: Document,
+    /// Named snapshots of the design (newest last).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    versions: Vec<Version>,
+}
+
+/// A named snapshot kept inside the design file.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Version {
+    pub name: String,
+    /// Seconds since the Unix epoch.
+    pub time: u64,
+    pub doc: Document,
+    /// Small PNG preview, base64.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thumb: String,
 }
 
 pub fn save(path: &Path, doc: &Document) -> Result<(), String> {
-    let f = FileFmt { format: FORMAT.into(), version: 1, doc: doc.clone() };
+    save_with_versions(path, doc, &[])
+}
+
+pub fn save_with_versions(path: &Path, doc: &Document, versions: &[Version]) -> Result<(), String> {
+    let f = FileFmt { format: FORMAT.into(), version: 1, doc: doc.clone(), versions: versions.to_vec() };
     let s = serde_json::to_string_pretty(&f).map_err(|e| e.to_string())?;
-    std::fs::write(path, s).map_err(|e| e.to_string())
+    // write next to the target and rename, so a crash mid-write can't destroy the old file
+    let tmp = path.with_extension("trd.tmp");
+    std::fs::write(&tmp, s).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 pub fn load(path: &Path) -> Result<Document, String> {
+    load_with_versions(path).map(|r| r.0)
+}
+
+pub fn load_with_versions(path: &Path) -> Result<(Document, Vec<Version>), String> {
     let s = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let f: FileFmt = serde_json::from_str(&s).map_err(|e| format!("not a valid design file: {e}"))?;
     if f.format != FORMAT {
@@ -30,7 +56,7 @@ pub fn load(path: &Path) -> Result<Document, String> {
     let mut doc = f.doc;
     doc.normalize_ids();
     doc.ensure_meshes();
-    Ok(doc)
+    Ok((doc, f.versions))
 }
 
 pub fn export_stl(path: &Path, tris: &[[Vec3; 3]]) -> Result<(), String> {

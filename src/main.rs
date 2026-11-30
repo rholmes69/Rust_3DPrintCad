@@ -15,6 +15,7 @@ mod print;
 mod render;
 mod scene;
 mod settings;
+mod templates;
 
 use eframe::egui;
 
