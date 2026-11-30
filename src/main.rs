@@ -7,6 +7,7 @@ mod csg;
 mod generators;
 mod io;
 mod llm;
+mod mcp;
 mod mesh;
 mod openrouter;
 mod outline;

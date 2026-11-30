@@ -15,6 +15,8 @@ enum Shot {
     Version(usize),
     Bundle(PathBuf),
     LibraryThumb(PathBuf),
+    /// render_image call from an external agent.
+    Mcp,
 }
 
 pub struct LibState {
@@ -202,6 +204,10 @@ impl App {
 
     // ------------------------------------------------------------ screenshots
 
+    pub(super) fn request_mcp_shot(&mut self, ctx: &egui::Context) {
+        self.request_shot(ctx, Shot::Mcp);
+    }
+
     fn request_shot(&mut self, ctx: &egui::Context, s: Shot) {
         self.lib.pending_shot = Some(s);
         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
@@ -234,6 +240,14 @@ impl App {
                 },
                 None => self.status.push_str(" (no preview: viewport not visible)"),
             },
+            Shot::Mcp => {
+                if let Some((tx, _)) = self.mcp.shot.take() {
+                    let r = crop_png(img, self.lib.view_rect, ppp, 1280)
+                        .map(|png| vec![crate::mcp::Content::Png(base64::engine::general_purpose::STANDARD.encode(png))])
+                        .ok_or_else(|| "the 3D view isn't visible".to_string());
+                    let _ = tx.send(r);
+                }
+            }
             Shot::LibraryThumb(p) => {
                 if let Some(png) = crop_png(img, self.lib.view_rect, ppp, 200) {
                     let _ = std::fs::write(p, png);

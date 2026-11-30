@@ -30,6 +30,9 @@ pub struct Settings {
     pub budget_usd: f64,
     pub spend_month: String,
     pub spend_usd: f64,
+    /// Local MCP server for external AI agents.
+    pub mcp_enabled: bool,
+    pub mcp_port: u16,
 }
 
 impl Default for Settings {
@@ -49,6 +52,8 @@ impl Default for Settings {
             budget_usd: 0.0,
             spend_month: String::new(),
             spend_usd: 0.0,
+            mcp_enabled: false,
+            mcp_port: crate::mcp::DEFAULT_PORT,
         }
     }
 }
