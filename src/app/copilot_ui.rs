@@ -67,9 +67,9 @@ struct Attachment {
 
 pub struct Copilot {
     pub open: bool,
-    client: llm::Client,
+    pub(super) client: llm::Client,
     pub(super) settings: Settings,
-    local: Vec<LocalModel>,
+    pub(super) local: Vec<LocalModel>,
     local_err: Option<String>,
     local_loaded: bool,
     remote: Vec<orr::ModelInfo>,
@@ -81,7 +81,7 @@ pub struct Copilot {
     query: String,
     msgs: Vec<Msg>,
     input: String,
-    busy: bool,
+    pub(super) busy: bool,
     turn_model: String,
     turn_prompt: String,
     attachments: Vec<Attachment>,
@@ -155,14 +155,14 @@ impl Copilot {
         self.focus = true;
     }
 
-    fn builder_model(&self) -> Option<String> {
+    pub(super) fn builder_model(&self) -> Option<String> {
         if !self.settings.model.is_empty() {
             return Some(self.settings.model.clone());
         }
         self.mem_fallback.clone().or_else(|| llm::pick_builder(&self.local))
     }
 
-    fn vision_model(&self, builder: &str) -> Option<String> {
+    pub(super) fn vision_model(&self, builder: &str) -> Option<String> {
         if !self.settings.vision_model.is_empty() {
             return Some(self.settings.vision_model.clone());
         }
@@ -225,6 +225,8 @@ impl App {
                     }
                 }
                 Event::KeyStatus(r) => self.copilot.key_status = Some(r),
+                Event::PlanStatus(s) => self.mv_status(s),
+                Event::Planned(r) => self.mv_planned(r),
                 Event::Status(s) => {
                     if let Some(m) = self.streaming_msg() {
                         m.status = s;
@@ -426,7 +428,7 @@ impl App {
 
     // ------------------------------------------------------------ sending
 
-    fn copilot_send(&mut self, text: String) {
+    pub(super) fn copilot_send(&mut self, text: String) {
         let text = text.trim().to_string();
         if self.copilot.busy || (text.is_empty() && self.copilot.attachments.is_empty()) {
             return;
@@ -530,6 +532,7 @@ impl App {
                 _ => continue,
             };
             match ext.as_str() {
+                "png" | "jpg" | "jpeg" if self.mv.open => self.mv_add_picture(ctx, name, &bytes),
                 "png" | "jpg" | "jpeg" => self.copilot_attach(ctx, name, &bytes),
                 "svg" => self.import_svg(f.path.clone().or_else(|| Some(PathBuf::from(&name))), Some(bytes)),
                 "stl" => match io::parse_stl(&bytes) {

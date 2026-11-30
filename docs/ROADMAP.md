@@ -2,7 +2,7 @@
 
 Ordered roughly by value for 3D-printing users, and by how much they build on what already exists.
 
-## 1. Multi-view picture → components (1–9 views)
+## 1. Multi-view picture → components (1–9 views): done (tagged views, ghost backdrops, scale, per-step models, editable parts table)
 
 Today the Copilot can read attached pictures and build from one combined description. This turns that into a
 dedicated workflow for reverse-engineering real parts.
