@@ -68,7 +68,7 @@ struct Attachment {
 pub struct Copilot {
     pub open: bool,
     client: llm::Client,
-    settings: Settings,
+    pub(super) settings: Settings,
     local: Vec<LocalModel>,
     local_err: Option<String>,
     local_loaded: bool,

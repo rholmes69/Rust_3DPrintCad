@@ -46,7 +46,7 @@ undo step. Rust Blender's reviewer stage is the reference.
 - **Scripted generators:** let the AI write small sandboxed scripts (for example with Rhai) that output shapes.
   "Make a 30-tooth gear with a 5 mm D-shaft hole" then becomes exact geometry instead of an approximation.
 
-## 5. Printability toolkit
+## 5. Printability toolkit: done (overhang highlight, thin-wall check, repair, bed presets, auto-orient, split, 3MF)
 
 - Wall-thickness heat map and overhang highlighting in the viewport.
 - Manifold check and repair: weld vertices and remove T-junctions from the CSG output.

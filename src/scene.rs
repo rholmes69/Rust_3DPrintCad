@@ -587,25 +587,6 @@ impl Document {
         Some(id)
     }
 
-    /// World-space triangles of everything that would be printed.
-    pub fn export_tris(&self) -> Vec<[Vec3; 3]> {
-        let mut out = Vec::new();
-        for s in &self.shapes {
-            if s.hidden || s.hole {
-                continue;
-            }
-            let m = s.matrix();
-            let flip = m.determinant() < 0.0;
-            for t in &s.mesh().tris {
-                let mut p = t.v.map(|v| m.transform_point3(v.pos));
-                if flip {
-                    p.swap(1, 2);
-                }
-                out.push(p);
-            }
-        }
-        out
-    }
 }
 
 #[cfg(test)]

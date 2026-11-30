@@ -18,6 +18,8 @@ pub struct Settings {
     pub copilot_open: bool,
     /// Check AI builds for geometry mistakes and ask the model to fix them.
     pub review: bool,
+    /// Printer preset name (bed size check); empty = none.
+    pub printer: String,
 }
 
 impl Default for Settings {
@@ -30,6 +32,7 @@ impl Default for Settings {
             remote_models: Vec::new(),
             copilot_open: true,
             review: true,
+            printer: String::new(),
         }
     }
 }

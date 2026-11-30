@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 mod copilot_ui;
+mod print_ui;
 mod tools;
 
 use tools::Tool;
@@ -169,6 +170,8 @@ enum Action {
     Duplicate,
     Delete,
     Distribute(usize),
+    AutoOrient,
+    Split(f32),
 }
 
 pub struct App {
@@ -200,6 +203,7 @@ pub struct App {
     guides: Vec<(Vec3, Vec3)>,
     /// Sketch tool points (workplane-local mm).
     sketch: Vec<[f32; 2]>,
+    print: print_ui::PrintState,
 }
 
 impl App {
@@ -236,7 +240,11 @@ impl App {
             ruler: None,
             guides: Vec::new(),
             sketch: Vec::new(),
+            print: Default::default(),
         };
+        if let Some(p) = crate::print::printer(&app.copilot.settings.printer) {
+            app.grid_half = p.bed[0].max(p.bed[1]) / 2.0;
+        }
         if std::env::args().any(|a| a == "--demo") {
             app.load_demo();
         }
@@ -700,7 +708,8 @@ impl App {
     }
 
     fn export_stl(&mut self) {
-        let tris = self.doc.export_tris();
+        self.doc.ensure_meshes();
+        let (tris, fixed) = self.repaired_export_tris();
         if tris.is_empty() {
             self.status = "Nothing to export (holes and hidden shapes are skipped).".into();
             return;
@@ -713,7 +722,12 @@ impl App {
             return;
         };
         match io::export_stl(&p, &tris) {
-            Ok(()) => self.status = format!("Exported {} triangles to {}", tris.len(), p.display()),
+            Ok(()) => {
+                self.status = format!("Exported {} triangles to {}", tris.len(), p.display());
+                if fixed > 0 {
+                    self.status.push_str(&format!(" ({fixed} object(s) had CSG cracks, repaired)"));
+                }
+            }
             Err(e) => self.status = format!("Export failed: {e}"),
         }
     }
@@ -1342,6 +1356,7 @@ impl App {
                 });
             }
         }
+        items.extend(self.print_items());
         let frame = FrameData {
             vp: view.vp,
             eye: view.eye,
@@ -1385,6 +1400,7 @@ impl App {
 
     fn draw_overlay(&self, painter: &egui::Painter, view: &View, handles: Option<&Handles>, hover: Option<Pos2>) {
         let rect = view.rect;
+        self.draw_bed(painter, view);
         for id in &self.sel {
             if let Some(s) = self.doc.find(*id) {
                 if !s.hidden {
@@ -1654,6 +1670,7 @@ impl App {
                     }
                     ui.checkbox(&mut self.cam.ortho, "Orthographic");
                 });
+                ui.menu_button("Print", |ui| self.print_menu(ui));
                 ui.menu_button("Help", |ui| {
                     ui.label(HELP);
                 });
@@ -1759,6 +1776,8 @@ impl App {
             Action::Duplicate => self.duplicate(),
             Action::Delete => self.delete_selected(),
             Action::Distribute(axis) => self.distribute(axis),
+            Action::AutoOrient => self.auto_orient_selected(),
+            Action::Split(z) => self.split_selected(z),
         }
     }
 
@@ -2060,6 +2079,21 @@ impl App {
                 changed |= ui.checkbox(&mut s.locked, "Locked").changed();
                 changed |= ui.checkbox(&mut s.hidden, "Hidden").changed();
             });
+            if !s.hole {
+                let (mn, mx) = s.world_bbox();
+                if self.print.split_z <= mn.z || self.print.split_z >= mx.z {
+                    self.print.split_z = ((mn.z + mx.z) * 0.5 * 10.0).round() / 10.0;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Auto-orient").on_hover_text("Turn it so it needs the least support").clicked() {
+                        action = Some(Action::AutoOrient);
+                    }
+                    if ui.button("Split at Z").on_hover_text("Cut into two halves that print flat").clicked() {
+                        action = Some(Action::Split(self.print.split_z));
+                    }
+                    ui.add(egui::DragValue::new(&mut self.print.split_z).speed(0.25).range(mn.z..=mx.z).suffix(" mm").max_decimals(1));
+                });
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 for (i, n) in ["Mirror X", "Mirror Y", "Mirror Z"].iter().enumerate() {
@@ -2196,6 +2230,13 @@ impl App {
                     ui.label("Workplane");
                     ui.separator();
                     ui.label(format!("{} objects", self.doc.shapes.len()));
+                    ui.separator();
+                    self.printer_combo(ui);
+                    let out = self.out_of_bed();
+                    if !out.is_empty() {
+                        ui.colored_label(Color32::from_rgb(210, 30, 30), format!("Off the bed: {}", out.join(", ")))
+                            .on_hover_text("These objects stick out of the printer's build volume");
+                    }
                 });
             });
         });
@@ -2340,6 +2381,7 @@ impl eframe::App for App {
         self.palette(ctx);
         self.copilot_panel(ctx);
         self.inspector(ctx);
+        self.print_check_window(ctx);
         self.doc.ensure_meshes();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
