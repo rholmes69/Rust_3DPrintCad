@@ -33,6 +33,8 @@ pub struct Settings {
     /// Local MCP server for external AI agents.
     pub mcp_enabled: bool,
     pub mcp_port: u16,
+    /// Say what changed after a spoken request.
+    pub voice_speak: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +56,7 @@ impl Default for Settings {
             spend_usd: 0.0,
             mcp_enabled: false,
             mcp_port: crate::mcp::DEFAULT_PORT,
+            voice_speak: true,
         }
     }
 }

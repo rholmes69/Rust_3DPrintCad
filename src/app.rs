@@ -19,6 +19,7 @@ mod multiview_ui;
 mod routing_ui;
 mod print_ui;
 mod tools;
+mod voice_ui;
 
 use tools::Tool;
 
@@ -214,6 +215,7 @@ pub struct App {
     mv: multiview_ui::MvState,
     bench: routing_ui::BenchState,
     mcp: mcp_ui::McpState,
+    voice: voice_ui::VoiceState,
 }
 
 impl App {
@@ -256,6 +258,7 @@ impl App {
             mv: Default::default(),
             bench: Default::default(),
             mcp: Default::default(),
+            voice: Default::default(),
         };
         if std::env::args().any(|a| a == "--mcp") {
             app.copilot.settings.mcp_enabled = true;
@@ -2432,6 +2435,7 @@ impl eframe::App for App {
         self.handle_screenshots(ctx);
         self.mcp_sync(ctx);
         self.mcp_poll(ctx);
+        self.voice_poll(ctx);
         self.autosave_tick();
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
