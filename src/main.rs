@@ -11,6 +11,7 @@ mod mesh;
 mod openrouter;
 mod outline;
 mod primitives;
+mod print;
 mod render;
 mod scene;
 mod settings;

@@ -29,6 +29,20 @@ Add `-- --demo` to start with a sample scene.
 - Undo/redo, copy/paste/duplicate, box select, and an object list.
 - Orbit, pan, and zoom; Home/Top/Front/Right views, fit, and an orthographic toggle.
 - Save/open designs as `.trd` (JSON); import STL; export binary STL (holes and hidden shapes are skipped).
+- Workplane on any face (W), ruler with editable distances (R), smart snap guides, align dots (L), distribute.
+- Text (T) in any installed font, SVG import, and a sketch tool (K) that extrudes a drawn outline.
+- Generators: gear, bolt, nut, spring, print-in-place hinge, box with lid, honeycomb, rounded box, countersink.
+
+## Printing
+
+- **Printer presets** (status bar): Bambu, Prusa, Creality, Anycubic, Elegoo and Voron beds. The bed outline turns
+  red and the status bar names any object that sticks out of the build volume.
+- **Print > Show overhangs** paints faces steeper than 45° red. **Check printability** reports cracks, overhang area,
+  walls thinner than 1.2 mm (marked orange), bed fit, and floating or sunken parts.
+- **Auto-orient** (Print menu or Inspector) turns a part to need the least support. **Split at Z** cuts a part in
+  two and lays the top half on its cut face.
+- **Export STL** welds the CSG seams and closes T-junction cracks, so exports are watertight.
+  **Export 3MF** keeps each part's colour (and multicolour groups) for multi-material slicers.
 
 ## AI Copilot
 
@@ -54,7 +68,8 @@ current design and answers with editor commands (add shapes, holes, group, move,
   model recreates them. Several pictures are treated as views of the same object.
 
 `examples/robot-arm/` has five parts (base, shoulder clevis, link, servo mount, gripper finger) built by Claude
-Haiku 4.5 through the Copilot; open them with File ▸ Open or `tinkerrust examplesobot-arm-base.trd`.
+Haiku 4.5 through the Copilot; open them with File ▸ Open or `tinkerrust examples
+obot-arm-base.trd`.
 
 Settings (models, Ollama host, OpenRouter key) are saved in `%APPDATA%	inkerrust\settings.json`.
 
