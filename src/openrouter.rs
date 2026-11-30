@@ -12,6 +12,44 @@ pub const KEYS_URL: &str = "https://openrouter.ai/keys";
 
 static KEY: RwLock<String> = RwLock::new(String::new());
 
+/// Tokens and dollars reported by OpenRouter for the requests made on this thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    /// USD
+    pub cost: f64,
+}
+
+impl Usage {
+    pub fn is_empty(&self) -> bool {
+        self.prompt_tokens == 0 && self.completion_tokens == 0 && self.cost == 0.0
+    }
+}
+
+thread_local! {
+    static USAGE: std::cell::Cell<Usage> = const { std::cell::Cell::new(Usage { prompt_tokens: 0, completion_tokens: 0, cost: 0.0 }) };
+}
+
+fn record_usage(v: &Value) {
+    let u = &v["usage"];
+    if !u.is_object() {
+        return;
+    }
+    USAGE.with(|c| {
+        let mut x = c.get();
+        x.prompt_tokens += u["prompt_tokens"].as_u64().unwrap_or(0);
+        x.completion_tokens += u["completion_tokens"].as_u64().unwrap_or(0);
+        x.cost += u["cost"].as_f64().unwrap_or(0.0);
+        c.set(x);
+    });
+}
+
+/// Usage accumulated since the last call (on this thread), then reset.
+pub fn take_usage() -> Usage {
+    USAGE.with(|c| c.replace(Usage::default()))
+}
+
 /// API base; `TR_OPENROUTER_URL` overrides it (tests, proxies).
 fn base() -> String {
     std::env::var("TR_OPENROUTER_URL")
@@ -79,7 +117,8 @@ pub struct Opts {
 }
 
 fn body(model: &str, messages: &[Value], o: &Opts, stream: bool) -> Value {
-    let mut b = json!({"model": model_id(model), "messages": messages, "temperature": o.temperature, "stream": stream});
+    // "usage": OpenRouter then reports tokens and the exact cost with the answer
+    let mut b = json!({"model": model_id(model), "messages": messages, "temperature": o.temperature, "stream": stream, "usage": {"include": true}});
     if o.json {
         b["response_format"] = json!({"type": "json_object"});
     }
@@ -100,6 +139,7 @@ pub fn complete(agent: &ureq::Agent, model: &str, messages: &[Value], o: &Opts) 
             }
             return Err(error_text(status, &v));
         }
+        record_usage(&v);
         return Ok(v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string());
     }
     Err("OpenRouter request failed".into())
@@ -144,6 +184,7 @@ pub fn stream(
             if v.get("error").is_some() {
                 return Err(error_text(v["error"]["code"].as_u64().unwrap_or(500) as u16, &v));
             }
+            record_usage(&v);
             if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
                 if !t.is_empty() {
                     all.push_str(t);
@@ -259,7 +300,7 @@ mod tests {
         let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
         let h = std::thread::spawn(move || {
             let mut seen = vec![];
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let Ok(mut rq) = server.recv() else { break };
                 let auth = rq
                     .headers()
@@ -275,9 +316,9 @@ mod tests {
                 let resp = if url.ends_with("/models") {
                     tiny_http::Response::from_string(r#"{"data":[{"id":"z/vision-1","name":"Z Vision","context_length":32000,"pricing":{"prompt":"0.000001","completion":"0.000002"},"architecture":{"input_modalities":["text","image"]}},{"id":"a/text","name":"A","context_length":8000,"pricing":{"prompt":"0","completion":"0"},"architecture":{"input_modalities":["text"]}}]}"#)
                 } else if b.contains("\"stream\":true") {
-                    tiny_http::Response::from_string(": OPENROUTER PROCESSING\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"{\\\"reply\\\":\\\"Hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\\\",\\\"commands\\\":[]}\"}}]}\n\ndata: [DONE]\n\n")
+                    tiny_http::Response::from_string(": OPENROUTER PROCESSING\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"{\\\"reply\\\":\\\"Hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\\\",\\\"commands\\\":[]}\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"cost\":0.0005}}\n\ndata: [DONE]\n\n")
                 } else {
-                    tiny_http::Response::from_string(r#"{"choices":[{"message":{"role":"assistant","content":"two boxes"}}]}"#)
+                    tiny_http::Response::from_string(r#"{"choices":[{"message":{"role":"assistant","content":"two boxes"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"cost":0.0001}}"#)
                 };
                 let _ = rq.respond(resp);
             }
@@ -303,12 +344,21 @@ mod tests {
         let text = stream(&agent, "openrouter:a/text", &msgs, &Opts { json: true, ..Default::default() }, &AtomicBool::new(false), &mut |t| pieces.push(t.to_string())).unwrap();
         assert_eq!(text, r#"{"reply":"Hi","commands":[]}"#);
         assert_eq!(pieces.len(), 2);
+        let _ = take_usage();
+        let u = {
+            let _ = stream(&agent, "openrouter:a/text", &msgs, &Opts::default(), &AtomicBool::new(false), &mut |_| {});
+            take_usage()
+        };
+        assert_eq!((u.prompt_tokens, u.completion_tokens), (120, 30));
+        assert!((u.cost - 0.0005).abs() < 1e-12);
         let c = complete(&agent, "openrouter:z/vision-1", &[image_message("what?", &["AAAA".into()])], &Opts::default()).unwrap();
         assert_eq!(c, "two boxes");
+        assert!((take_usage().cost - 0.0001).abs() < 1e-12);
         unsafe { std::env::remove_var("TR_OPENROUTER_URL") };
         let seen = h.join().unwrap();
         assert!(seen.iter().filter(|s| s.contains("/chat/completions")).all(|s| s.contains("Bearer sk-or-test")), "{seen:?}");
         assert!(seen.iter().any(|s| s.contains("response_format")));
+        assert!(seen.iter().filter(|s| s.contains("/chat/completions")).all(|s| s.contains(r#""usage":{"include":true}"#)));
         assert!(seen.iter().any(|s| s.contains("data:image/png;base64,AAAA")));
     }
 }

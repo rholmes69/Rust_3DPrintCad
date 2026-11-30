@@ -33,6 +33,18 @@ Add `-- --demo` to start with a sample scene.
 - Text (T) in any installed font, SVG import, and a sketch tool (K) that extrudes a drawn outline.
 - Generators: gear, bolt, nut, spring, print-in-place hinge, box with lid, honeycomb, rounded box, countersink.
 
+## Routing, cost and benchmark
+
+In the Copilot's settings (gear button) under **Routing & cost**:
+
+- **Send quick edits to a fast model:** clear edits ("make it red", "move the peg left") go to a small model
+  (automatically the biggest installed one up to ~4.5B), new builds stay on the main model. Rules decide clear cases
+  instantly; an optional **decision model** settles unclear ones.
+- **Cost:** every OpenRouter answer shows its real token count and price, with an estimate up front when the model's
+  price is known. A **monthly budget** stops cloud requests once it's reached.
+- **Model benchmark:** runs five fixed design prompts on the models you tick, builds each answer in a scratch design
+  and scores it (commands that work, geometry checks, holes really cut), with time and cost per model.
+
 ## Pictures to parts
 
 Rebuild a real object from 1-9 photos or sketches (toolbar **Pictures to parts**, File menu, or open/drop images):

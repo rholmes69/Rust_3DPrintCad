@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 mod copilot_ui;
 mod library_ui;
 mod multiview_ui;
+mod routing_ui;
 mod print_ui;
 mod tools;
 
@@ -210,6 +211,7 @@ pub struct App {
     versions: Vec<io::Version>,
     lib: library_ui::LibState,
     mv: multiview_ui::MvState,
+    bench: routing_ui::BenchState,
 }
 
 impl App {
@@ -250,6 +252,7 @@ impl App {
             versions: Vec::new(),
             lib: Default::default(),
             mv: Default::default(),
+            bench: Default::default(),
         };
         if let Some(p) = crate::print::printer(&app.copilot.settings.printer) {
             app.grid_half = p.bed[0].max(p.bed[1]) / 2.0;
@@ -2448,6 +2451,7 @@ impl eframe::App for App {
         self.versions_window(ctx);
         self.save_to_library_window(ctx);
         self.multiview_window(ctx);
+        self.bench_window(ctx);
         self.doc.ensure_meshes();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)

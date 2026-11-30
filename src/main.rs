@@ -13,6 +13,7 @@ mod outline;
 mod primitives;
 mod print;
 mod render;
+mod routing;
 mod scene;
 mod settings;
 mod templates;

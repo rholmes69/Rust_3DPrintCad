@@ -69,7 +69,7 @@ Run a local Model Context Protocol server on 127.0.0.1 with these tools: `run_co
 agents could then design in the live app. Every call shows in the Copilot chat and is one undo step. This reuses
 the same JSON command language.
 
-## 8. Smarter model routing and cost control
+## 8. Smarter model routing and cost control: done (quick-edit routing, usage and budget, benchmark panel). tev1 itself can't be used: Ollama exposes only a "decision" capability for it and rejects chat/generate requests, so any small chat model decides instead.
 
 - **Two-stage routing:** a small decision model (for example `tev1`, which is already installed here) handles quick
   edits in under a second and hands large builds to the builder model.
