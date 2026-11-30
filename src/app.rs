@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 mod copilot_ui;
 mod library_ui;
+mod multiview_ui;
 mod print_ui;
 mod tools;
 
@@ -208,6 +209,7 @@ pub struct App {
     /// Named versions saved inside the design file.
     versions: Vec<io::Version>,
     lib: library_ui::LibState,
+    mv: multiview_ui::MvState,
 }
 
 impl App {
@@ -247,6 +249,7 @@ impl App {
             print: Default::default(),
             versions: Vec::new(),
             lib: Default::default(),
+            mv: Default::default(),
         };
         if let Some(p) = crate::print::printer(&app.copilot.settings.printer) {
             app.grid_half = p.bed[0].max(p.bed[1]) / 2.0;
@@ -263,6 +266,15 @@ impl App {
             }
             if a == "--copilot" || a == "--copilot-model" {
                 skip = true;
+                continue;
+            }
+            let lower = a.to_lowercase();
+            if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                // pictures open the Pictures -> parts window
+                if let Ok(bytes) = std::fs::read(&a) {
+                    let name = PathBuf::from(&a).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    app.mv_add_picture(&cc.egui_ctx, name, &bytes);
+                }
                 continue;
             }
             if a.to_lowercase().ends_with(".trd") {
@@ -1411,6 +1423,7 @@ impl App {
 
     fn draw_overlay(&self, painter: &egui::Painter, view: &View, handles: Option<&Handles>, hover: Option<Pos2>) {
         let rect = view.rect;
+        self.draw_backdrops(painter, view);
         self.draw_bed(painter, view);
         for id in &self.sel {
             if let Some(s) = self.doc.find(*id) {
@@ -1606,6 +1619,9 @@ impl App {
                     if item(ui, "Import SVG...", "") {
                         self.import_svg(None, None);
                     }
+                    if item(ui, "Pictures to parts...", "") {
+                        self.mv.open = true;
+                    }
                     if item(ui, "Export STL...", "Ctrl+E") {
                         self.export_stl();
                     }
@@ -1769,6 +1785,13 @@ impl App {
                     self.export_stl();
                 }
                 ui.separator();
+                if ui
+                    .selectable_label(self.mv.open, "Pictures to parts")
+                    .on_hover_text("Rebuild a real object from 1-9 photos or sketches")
+                    .clicked()
+                {
+                    self.mv.open = !self.mv.open;
+                }
                 if ui
                     .selectable_label(self.copilot.open, "✨ AI Copilot")
                     .on_hover_text("Build and edit with AI (Ctrl+L)")
@@ -2424,6 +2447,7 @@ impl eframe::App for App {
         self.recovery_window(ctx);
         self.versions_window(ctx);
         self.save_to_library_window(ctx);
+        self.multiview_window(ctx);
         self.doc.ensure_meshes();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)

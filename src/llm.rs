@@ -54,6 +54,44 @@ pub enum Request {
     ListRemote,
     CheckKey,
     Chat(ChatReq),
+    Plan(PlanReq),
+}
+
+/// Pictures -> parts list: read tagged views with a vision model, then plan components.
+pub struct PlanReq {
+    pub vision_model: String,
+    pub planner_model: String,
+    /// (view tag such as "front", base64 PNG)
+    pub views: Vec<(String, String)>,
+    /// Overall width of the object in mm, if known.
+    pub width_mm: Option<f32>,
+    /// Free-text hints ("the hole is 8 mm", "it's a wall bracket").
+    pub note: String,
+}
+
+/// One part of a planned object (sizes in mm, position = centre of its bottom face).
+#[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct Component {
+    pub name: String,
+    pub shape: String,
+    pub size: [f32; 3],
+    pub position: [f32; 3],
+    #[serde(default)]
+    pub rotation: [f32; 3],
+    #[serde(default)]
+    pub hole: bool,
+    #[serde(default)]
+    pub color: String,
+    /// Parts with the same group are combined into one named group.
+    #[serde(default)]
+    pub group: String,
+}
+
+#[derive(Debug)]
+pub struct Plan {
+    pub description: String,
+    pub components: Vec<Component>,
+    pub secs: f32,
 }
 
 #[derive(Debug)]
@@ -70,6 +108,9 @@ pub enum Event {
     /// `model` is the one that actually answered (may be the fallback).
     Done { model: String, reply: String, commands: Vec<Command>, secs: f32 },
     Error(String),
+    /// Progress of a pictures -> parts plan.
+    PlanStatus(String),
+    Planned(Result<Plan, String>),
 }
 
 pub struct Client {
@@ -105,6 +146,7 @@ impl Client {
                             cancel2.store(false, Ordering::Relaxed);
                             run_chat(&agent, &host, r, &ev_tx, &repaint, &cancel2)
                         }
+                        Request::Plan(r) => Event::Planned(run_plan(&agent, &host, r, &ev_tx, &repaint)),
                     };
                     let _ = ev_tx.send(ev);
                     repaint();
@@ -262,6 +304,143 @@ fn describe(agent: &ureq::Agent, host: &str, model: &str, images: &[String], req
         return Err(format!("{model} returned an empty description"));
     }
     Ok(text)
+}
+
+const PLAN_PROMPT: &str = r##"You turn a description of a real object into a parts list for a 3D-printing CAD app.
+Output ONE JSON object: {"components":[{"name","shape","size":[x,y,z],"position":[x,y,z],"rotation":[0,0,0],"hole":false,"color":"#rrggbb","group":"..."}]}
+Units are millimetres. Z is up, the object stands on z = 0, X is right, -Y is the front. "size" is the bounding box
+[width x, depth y, height z]; "position" is the centre of the part's BOTTOM face. Parts that touch must overlap a little.
+shape is one of: box, cylinder, sphere, cone, pyramid, roof, wedge, half_sphere, torus, tube, polygon, star.
+Cut-outs (holes, slots, pockets) are parts with "hole": true that overlap the solid they cut and extend ~1 mm past
+its faces. Give every part a clear unique name. Parts that form one rigid piece (including their holes) share the
+same "group" name; separate moving pieces get different groups. At most 30 components."##;
+
+fn plan_schema() -> Value {
+    let v3 = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
+    json!({
+        "type": "object",
+        "properties": {"components": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"}, "shape": {"type": "string"},
+                "size": v3, "position": v3, "rotation": v3,
+                "hole": {"type": "boolean"}, "color": {"type": "string"}, "group": {"type": "string"}
+            },
+            "required": ["name", "shape", "size", "position"]
+        }}},
+        "required": ["components"]
+    })
+}
+
+fn num3(v: &Value, default: f32) -> Option<[f32; 3]> {
+    let a = v.as_array()?;
+    let n = |i: usize| a.get(i).and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.trim().parse().ok()))).map(|x| x as f32);
+    Some([n(0)?, n(1)?, n(2).unwrap_or(default)])
+}
+
+/// Lenient parse of the planner's answer.
+pub fn parse_components(text: &str) -> Result<Vec<Component>, String> {
+    let t = strip_think(text);
+    let (a, b) = (t.find('{').ok_or("the planner didn't return JSON")?, t.rfind('}').ok_or("the planner didn't return JSON")?);
+    let v: Value = serde_json::from_str(&t[a..=b]).map_err(|e| format!("the planner returned broken JSON: {e}"))?;
+    let list = v["components"].as_array().or_else(|| v["parts"].as_array()).ok_or("the planner returned no components")?;
+    let mut out = Vec::new();
+    for c in list {
+        let name = c["name"].as_str().unwrap_or("").trim().to_string();
+        let Some(size) = num3(&c["size"], f32::NAN) else { continue };
+        let size = [size[0], size[1], if size[2].is_nan() { size[0].min(size[1]) } else { size[2] }];
+        if size.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+            continue;
+        }
+        out.push(Component {
+            name: if name.is_empty() { format!("Part {}", out.len() + 1) } else { name },
+            shape: c["shape"].as_str().unwrap_or("box").trim().to_lowercase(),
+            size,
+            position: num3(&c["position"], 0.0).or_else(|| num3(&c["pos"], 0.0)).unwrap_or([0.0; 3]),
+            rotation: num3(&c["rotation"], 0.0).unwrap_or([0.0; 3]),
+            hole: c["hole"].as_bool().unwrap_or(false),
+            color: c["color"].as_str().unwrap_or("").to_string(),
+            group: c["group"].as_str().unwrap_or("").trim().to_string(),
+        });
+    }
+    if out.is_empty() {
+        return Err("the planner's parts list was empty".into());
+    }
+    Ok(out)
+}
+
+/// Models often give part CENTRES although bottom-face positions were asked for. If the
+/// lowest solid sits exactly half its height above the bed, treat every z as a centre;
+/// then rest the whole object on the workplane.
+pub fn fix_centre_positions(parts: &mut [Component]) {
+    let solids = || parts.iter().filter(|p| !p.hole);
+    let Some(low) = solids().min_by(|a, b| a.position[2].total_cmp(&b.position[2])) else { return };
+    let (z, h) = (low.position[2], low.size[2]);
+    if z > 0.25 && (z - h / 2.0).abs() < 0.26 {
+        for p in parts.iter_mut() {
+            p.position[2] -= p.size[2] / 2.0;
+        }
+    }
+    let min_z = parts.iter().filter(|p| !p.hole).map(|p| p.position[2]).fold(f32::INFINITY, f32::min);
+    if min_z.is_finite() && min_z.abs() > 0.01 {
+        for p in parts.iter_mut() {
+            p.position[2] -= min_z;
+        }
+    }
+}
+
+fn run_plan(agent: &ureq::Agent, host: &str, r: PlanReq, tx: &Sender<Event>, repaint: &dyn Fn()) -> Result<Plan, String> {
+    let t0 = Instant::now();
+    let status = |s: String| {
+        let _ = tx.send(Event::PlanStatus(s));
+        repaint();
+    };
+    let mut ask = String::new();
+    for (i, (tag, _)) in r.views.iter().enumerate() {
+        ask += &format!("Picture {} is the {} view. ", i + 1, tag.to_uppercase());
+    }
+    if let Some(w) = r.width_mm {
+        ask += &format!("The whole object is {w} mm wide (left to right in the front view); size every part to that scale. ");
+    }
+    if !r.note.trim().is_empty() {
+        ask += &format!("Notes from the user: {}", r.note.trim());
+    }
+    ask += " Give each part's position as the centre of its BOTTOM face (z = height of its underside).";
+    let images: Vec<String> = r.views.iter().map(|v| v.1.clone()).collect();
+    status(format!("Reading {} view(s) with {}…", images.len(), display_model(&r.vision_model)));
+    let description = describe(agent, host, &r.vision_model, &images, &ask)?;
+    status(format!("Planning parts with {}…", display_model(&r.planner_model)));
+    let user = format!("{ask}\n\nDescription of the object from its pictures:\n{description}");
+    let text = if orr::is_remote(&r.planner_model) {
+        orr::complete(
+            agent,
+            &r.planner_model,
+            &[json!({"role": "system", "content": PLAN_PROMPT}), json!({"role": "user", "content": user})],
+            &orr::Opts { temperature: 0.2, json: true },
+        )?
+    } else {
+        let body = json!({
+            "model": r.planner_model,
+            "messages": [{"role": "system", "content": PLAN_PROMPT}, {"role": "user", "content": user}],
+            "stream": false,
+            "think": false,
+            "format": plan_schema(),
+            "keep_alive": "30m",
+            "options": {"temperature": 0.2, "num_ctx": 8192}
+        });
+        let mut resp = agent
+            .post(&format!("{host}/api/chat"))
+            .send_json(&body)
+            .map_err(|e| friendly_error(&e.to_string(), &r.planner_model))?;
+        let v: Value = resp.body_mut().read_json().map_err(|e| format!("bad response from {}: {e}", r.planner_model))?;
+        if let Some(e) = v["error"].as_str() {
+            return Err(friendly_error(e, &r.planner_model));
+        }
+        v["message"]["content"].as_str().unwrap_or("").to_string()
+    };
+    let mut components = parse_components(&text)?;
+    fix_centre_positions(&mut components);
+    Ok(Plan { description, components, secs: t0.elapsed().as_secs_f32() })
 }
 
 fn run_chat(agent: &ureq::Agent, host: &str, r: ChatReq, tx: &Sender<Event>, repaint: &dyn Fn(), cancel: &AtomicBool) -> Event {
@@ -472,6 +651,74 @@ pub fn prepare_image(bytes: &[u8]) -> Result<(String, image::RgbaImage), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live pictures -> parts run (costs a few cents on OpenRouter):
+    /// `TR_PLAN_IMAGE=photo.png TR_PLAN_MODEL=openrouter:anthropic/claude-haiku-4.5 cargo test live_plan -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_plan_from_a_picture() {
+        let img = std::fs::read(std::env::var("TR_PLAN_IMAGE").expect("TR_PLAN_IMAGE")).unwrap();
+        let model = std::env::var("TR_PLAN_MODEL").expect("TR_PLAN_MODEL");
+        orr::set_key(&crate::settings::Settings::load().openrouter_key);
+        let (b64, _) = prepare_image(&img).unwrap();
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let (tx, _rx) = channel();
+        let r = run_plan(
+            &agent,
+            "http://127.0.0.1:11434",
+            PlanReq {
+                vision_model: model.clone(),
+                planner_model: model,
+                views: vec![("iso".into(), b64)],
+                width_mm: Some(80.0),
+                note: std::env::var("TR_PLAN_NOTE").unwrap_or_default(),
+            },
+            &tx,
+            &|| {},
+        )
+        .unwrap();
+        eprintln!("--- description ({:.0}s)
+{}
+--- parts", r.secs, r.description);
+        for c in &r.components {
+            eprintln!("{c:?}");
+        }
+        assert!(r.components.len() >= 2);
+    }
+
+    #[test]
+    fn centre_positions_are_converted() {
+        let mk = |z: f32, h: f32, hole: bool| Component { size: [10.0, 10.0, h], position: [0.0, 0.0, z], hole, ..Default::default() };
+        // what Claude Haiku actually returned for the robot base: centres
+        let mut p = vec![mk(6.0, 12.0, false), mk(36.0, 60.0, false), mk(59.5, 21.0, true), mk(6.0, 13.0, true)];
+        fix_centre_positions(&mut p);
+        let z: Vec<f32> = p.iter().map(|c| c.position[2]).collect();
+        assert_eq!(z, vec![0.0, 6.0, 49.0, -0.5]);
+        // already bottom positions: unchanged
+        let mut q = vec![mk(0.0, 12.0, false), mk(12.0, 60.0, false)];
+        fix_centre_positions(&mut q);
+        assert_eq!(q[1].position[2], 12.0);
+        // floating object is set down
+        let mut r = vec![mk(5.0, 4.0, false), mk(9.0, 4.0, false)];
+        fix_centre_positions(&mut r);
+        assert_eq!((r[0].position[2], r[1].position[2]), (0.0, 4.0));
+    }
+
+    #[test]
+    fn planner_answers_are_parsed_leniently() {
+        let t = r#"<think>hmm</think> Sure: {"components":[
+            {"name":"Base","shape":"Box","size":[60,40,"5"],"position":[0,0,0],"group":"Bracket"},
+            {"name":"Bolt hole","shape":"cylinder","size":[6,6],"position":[20,0,-1],"hole":true,"group":"Bracket"},
+            {"name":"bad","shape":"box","size":[0,1,1],"position":[0,0,0]},
+            {"shape":"sphere","size":[10,10,10],"pos":[0,0,5]}
+        ]} thanks"#;
+        let c = parse_components(t).unwrap();
+        assert_eq!(c.len(), 3);
+        assert_eq!((c[0].shape.as_str(), c[0].size, c[0].group.as_str()), ("box", [60.0, 40.0, 5.0], "Bracket"));
+        assert!(c[1].hole && c[1].size[2] == 6.0);
+        assert_eq!((c[2].name.as_str(), c[2].position), ("Part 3", [0.0, 0.0, 5.0]));
+        assert!(parse_components("no json here").is_err());
+    }
 
     fn lm(name: &str, vision: bool, builder: bool) -> LocalModel {
         LocalModel { name: name.into(), vision, builder, params: String::new() }

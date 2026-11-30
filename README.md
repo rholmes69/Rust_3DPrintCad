@@ -33,6 +33,18 @@ Add `-- --demo` to start with a sample scene.
 - Text (T) in any installed font, SVG import, and a sketch tool (K) that extrudes a drawn outline.
 - Generators: gear, bolt, nut, spring, print-in-place hinge, box with lid, honeycomb, rounded box, countersink.
 
+## Pictures to parts
+
+Rebuild a real object from 1-9 photos or sketches (toolbar **Pictures to parts**, File menu, or open/drop images):
+
+1. Tag each view (Front, Back, Left, Right, Top, Bottom, Iso, Detail); file names like `bracket_top.jpg` are
+   tagged automatically. Tagged side views can be shown as see-through **ghost backdrops** around the workplane.
+2. Set the object's width in mm (the scale) and add notes such as "holes are M4".
+3. Pick the **vision model** and the **planner model** separately (local Ollama or OpenRouter), then
+   **Read views and plan parts**. The planner returns a parts list in an editable table.
+4. **Build exactly** adds every part and groups each piece by its group name (one undo step), or
+   **Ask Copilot to build it** hands the table to the Copilot's builder model.
+
 ## History, library and sharing
 
 - **Autosave** every 45 s while there are unsaved changes; after a crash (or quitting without saving) the next start
