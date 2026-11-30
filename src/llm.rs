@@ -47,6 +47,9 @@ pub struct ChatReq {
     pub images: Vec<String>,
     /// Smaller local model to retry with if `model` doesn't fit in memory.
     pub fallback: Option<String>,
+    /// Fast model for quick edits (routing on), and an optional model that decides.
+    pub quick_model: Option<String>,
+    pub router_model: Option<String>,
 }
 
 pub enum Request {
@@ -55,6 +58,8 @@ pub enum Request {
     CheckKey,
     Chat(ChatReq),
     Plan(PlanReq),
+    /// Run the benchmark prompts on these models.
+    Bench(Vec<String>),
 }
 
 /// Pictures -> parts list: read tagged views with a vision model, then plan components.
@@ -111,6 +116,13 @@ pub enum Event {
     /// Progress of a pictures -> parts plan.
     PlanStatus(String),
     Planned(Result<Plan, String>),
+    /// The request was routed to this (quick) model.
+    Routed(String),
+    /// OpenRouter tokens and cost of the request that just finished.
+    Usage(orr::Usage),
+    BenchStatus(String),
+    BenchRow(crate::routing::BenchRow),
+    BenchDone,
 }
 
 pub struct Client {
@@ -147,7 +159,16 @@ impl Client {
                             run_chat(&agent, &host, r, &ev_tx, &repaint, &cancel2)
                         }
                         Request::Plan(r) => Event::Planned(run_plan(&agent, &host, r, &ev_tx, &repaint)),
+                        Request::Bench(models) => {
+                            cancel2.store(false, Ordering::Relaxed);
+                            run_bench(&agent, &host, &models, &ev_tx, &repaint, &cancel2);
+                            Event::BenchDone
+                        }
                     };
+                    let usage = orr::take_usage();
+                    if !usage.is_empty() {
+                        let _ = ev_tx.send(Event::Usage(usage));
+                    }
                     let _ = ev_tx.send(ev);
                     repaint();
                 }
@@ -443,8 +464,87 @@ fn run_plan(agent: &ureq::Agent, host: &str, r: PlanReq, tx: &Sender<Event>, rep
     Ok(Plan { description, components, secs: t0.elapsed().as_secs_f32() })
 }
 
+/// Ask a (small) model whether a request is a quick edit.
+fn route_with_model(agent: &ureq::Agent, host: &str, model: &str, request: &str) -> Option<bool> {
+    let prompt = format!("{}{request}", crate::routing::ROUTER_PROMPT);
+    let text = if orr::is_remote(model) {
+        orr::complete(agent, model, &[json!({"role": "user", "content": prompt})], &orr::Opts { temperature: 0.0, json: false }).ok()?
+    } else {
+        // structured output forces a one-word answer instead of an explanation
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": false,
+            "think": false,
+            "format": {"type": "object", "properties": {"route": {"type": "string", "enum": ["QUICK", "BUILD"]}}, "required": ["route"]},
+            "keep_alive": "30m",
+            "options": {"temperature": 0.0, "num_predict": 24}
+        });
+        let mut resp = agent.post(&format!("{host}/api/chat")).send_json(&body).ok()?;
+        let v: Value = resp.body_mut().read_json().ok()?;
+        v["message"]["content"].as_str()?.to_string()
+    };
+    crate::routing::parse_router(&strip_think(&text))
+}
+
+/// Smallest installed builder up to ~4.5B parameters (the automatic quick-edit model).
+pub fn pick_quick(models: &[LocalModel]) -> Option<String> {
+    models
+        .iter()
+        .filter(|m| m.builder && !m.vision)
+        .filter_map(|m| param_billions(m).filter(|b| *b <= 4.5).map(|b| (b, m)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, m)| m.name.clone())
+}
+
+/// Run every benchmark prompt on every model, reporting one row at a time.
+fn run_bench(agent: &ureq::Agent, host: &str, models: &[String], tx: &Sender<Event>, repaint: &dyn Fn(), cancel: &AtomicBool) {
+    let scene = copilot::describe_scene(&crate::scene::Document::default(), &[]);
+    for model in models {
+        for (i, p) in crate::routing::BENCH.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(Event::BenchStatus("Stopped".into()));
+                return;
+            }
+            let _ = tx.send(Event::BenchStatus(format!("{} - prompt {} of {}…", display_model(model), i + 1, crate::routing::BENCH.len())));
+            repaint();
+            let _ = orr::take_usage();
+            let t = Instant::now();
+            // deltas go to a private channel so nothing touches the user's design
+            let (dtx, drx) = channel();
+            let mut streamed = false;
+            let res = chat(agent, host, model, &[], &scene, p.text, &dtx, &|| {}, cancel, &mut streamed);
+            let mut cmds: Vec<Command> = drx.try_iter().filter_map(|e| if let Event::Delta { commands, .. } = e { Some(commands) } else { None }).flatten().collect();
+            let answer = res.map(|(_, rest)| {
+                cmds.extend(rest);
+                cmds
+            });
+            let cost = orr::take_usage().cost;
+            let row = crate::routing::score(model, i, answer.map_err(|e| friendly_error(&e, model)), t.elapsed().as_secs_f32(), cost);
+            let _ = tx.send(Event::BenchRow(row));
+            repaint();
+        }
+    }
+}
+
 fn run_chat(agent: &ureq::Agent, host: &str, r: ChatReq, tx: &Sender<Event>, repaint: &dyn Fn(), cancel: &AtomicBool) -> Event {
     let t0 = Instant::now();
+    let mut r = r;
+    if r.images.is_empty() {
+        if let Some(q) = r.quick_model.clone().filter(|q| *q != r.model) {
+            let quick = crate::routing::classify_rules(&r.prompt).or_else(|| {
+                let m = r.router_model.clone()?;
+                let _ = tx.send(Event::Status(format!("Routing with {}…", display_model(&m))));
+                repaint();
+                route_with_model(agent, host, &m, &r.prompt)
+            });
+            if quick == Some(true) {
+                let _ = tx.send(Event::Routed(q.clone()));
+                r.model = q;
+                r.fallback = None;
+            }
+        }
+    }
     let mut prompt = r.prompt.clone();
     if !r.images.is_empty() {
         let Some(vm) = r.vision_model.clone() else {
@@ -686,6 +786,47 @@ mod tests {
         assert!(r.components.len() >= 2);
     }
 
+    /// `TR_ROUTER_MODEL=qwen3:4b cargo test live_router -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_router_decides() {
+        let model = std::env::var("TR_ROUTER_MODEL").expect("TR_ROUTER_MODEL");
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        for (req, want) in [("a castle", false), ("the peg should be blue", true), ("a desk organiser with three pen slots and a phone dock", false), ("2 mm higher", true)] {
+            let t = Instant::now();
+            let got = route_with_model(&agent, "http://127.0.0.1:11434", &model, req);
+            eprintln!("{req:?} -> {got:?} (want quick={want}) in {:.1}s", t.elapsed().as_secs_f32());
+        }
+    }
+
+    /// `TR_BENCH_MODELS=openrouter:anthropic/claude-haiku-4.5 cargo test live_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_bench() {
+        orr::set_key(&crate::settings::Settings::load().openrouter_key);
+        let models: Vec<String> = std::env::var("TR_BENCH_MODELS").expect("TR_BENCH_MODELS").split(',').map(|s| s.trim().to_string()).collect();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_per_read(Some(Duration::from_secs(STALL_SECS)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let (tx, rx) = channel();
+        run_bench(&agent, "http://127.0.0.1:11434", &models, &tx, &|| {}, &AtomicBool::new(false));
+        let rows: Vec<crate::routing::BenchRow> = rx.try_iter().filter_map(|e| if let Event::BenchRow(r) = e { Some(r) } else { None }).collect();
+        for r in &rows {
+            eprintln!("{} #{}: score {} ok {} failed {} warnings {} shapes {} hole_cut {} {:.1}s ${:.4} {}", r.model, r.prompt + 1, r.score, r.ok_cmds, r.failed_cmds, r.warnings, r.shapes, r.hole_cut, r.secs, r.cost, r.note);
+        }
+        assert_eq!(rows.len(), models.len() * crate::routing::BENCH.len());
+    }
+
+    #[test]
+    fn quick_model_is_the_biggest_small_builder() {
+        let m = |name: &str, params: &str, builder: bool, vision: bool| LocalModel { name: name.into(), params: params.into(), builder, vision };
+        let models = vec![m("qwen3:8b", "8.2B", true, false), m("qwen3:4b", "4.0B", true, false), m("qwen3:1.7b", "1.7B", true, false), m("tev1", "3.2B", false, false), m("llava", "4B", true, true)];
+        assert_eq!(pick_quick(&models).as_deref(), Some("qwen3:4b"));
+        assert_eq!(pick_quick(&models[..1]), None);
+    }
+
     #[test]
     fn centre_positions_are_converted() {
         let mk = |z: f32, h: f32, hole: bool| Component { size: [10.0, 10.0, h], position: [0.0, 0.0, z], hole, ..Default::default() };
@@ -772,6 +913,8 @@ mod tests {
                 prompt: prompt.clone(),
                 images: vec![],
                 fallback: pick_smaller(&models, &model),
+                quick_model: None,
+                router_model: None,
             };
             let ev = run_chat(&agent, &host, req, &tx, &|| {}, &AtomicBool::new(false));
             let mut cmds: Vec<Command> = rx.try_iter().filter_map(|e| if let Event::Delta { commands, .. } = e { Some(commands) } else { None }).flatten().collect();

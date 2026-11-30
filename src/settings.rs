@@ -20,6 +20,16 @@ pub struct Settings {
     pub review: bool,
     /// Printer preset name (bed size check); empty = none.
     pub printer: String,
+    /// Send quick edits to a small fast model.
+    pub route_quick: bool,
+    /// Empty = the biggest installed model up to ~4.5B.
+    pub quick_model: String,
+    /// Model that settles unclear requests; empty = rules only.
+    pub router_model: String,
+    /// Monthly OpenRouter budget in USD (0 = no limit) and what was spent.
+    pub budget_usd: f64,
+    pub spend_month: String,
+    pub spend_usd: f64,
 }
 
 impl Default for Settings {
@@ -33,6 +43,12 @@ impl Default for Settings {
             copilot_open: true,
             review: true,
             printer: String::new(),
+            route_quick: false,
+            quick_model: String::new(),
+            router_model: String::new(),
+            budget_usd: 0.0,
+            spend_month: String::new(),
+            spend_usd: 0.0,
         }
     }
 }

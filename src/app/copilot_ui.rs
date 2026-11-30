@@ -72,7 +72,7 @@ pub struct Copilot {
     pub(super) local: Vec<LocalModel>,
     local_err: Option<String>,
     local_loaded: bool,
-    remote: Vec<orr::ModelInfo>,
+    pub(super) remote: Vec<orr::ModelInfo>,
     remote_err: Option<String>,
     remote_loading: bool,
     key_status: Option<Result<String, String>>,
@@ -116,6 +116,11 @@ impl Copilot {
         let repaint_ctx = ctx.clone();
         let client = llm::Client::new(settings.ollama_host.clone(), move || repaint_ctx.request_repaint());
         client.send(Request::ListLocal);
+        // prices for cost estimates
+        let remote_loading = orr::has_key();
+        if remote_loading {
+            client.send(Request::ListRemote);
+        }
         Self {
             open: settings.copilot_open,
             client,
@@ -125,7 +130,7 @@ impl Copilot {
             local_loaded: false,
             remote: vec![],
             remote_err: None,
-            remote_loading: false,
+            remote_loading,
             key_status: None,
             show_settings: false,
             browse: false,
@@ -176,7 +181,7 @@ impl Copilot {
         llm::pick_vision(&self.local)
     }
 
-    fn save_settings(&mut self) {
+    pub(super) fn save_settings(&mut self) {
         self.settings.copilot_open = self.open;
         // don't persist a --copilot-model override
         let mut s = self.settings.clone();
@@ -226,6 +231,14 @@ impl App {
                 }
                 Event::KeyStatus(r) => self.copilot.key_status = Some(r),
                 Event::PlanStatus(s) => self.mv_status(s),
+                Event::Routed(m) => {
+                    self.copilot.turn_model = m.clone();
+                    if let Some(msg) = self.streaming_msg() {
+                        msg.meta = format!("quick edit → {}", llm::display_model(&m));
+                    }
+                }
+                Event::Usage(u) => self.on_usage(u),
+                e @ (Event::BenchStatus(_) | Event::BenchRow(_) | Event::BenchDone) => self.bench_event(e),
                 Event::Planned(r) => self.mv_planned(r),
                 Event::Status(s) => {
                     if let Some(m) = self.streaming_msg() {
@@ -298,6 +311,13 @@ impl App {
                     self.copilot_finish();
                 }
             }
+        }
+    }
+
+    /// Add "1234 tokens · $0.002" to the answer being streamed.
+    pub(super) fn note_usage(&mut self, line: String) {
+        if let Some(m) = self.streaming_msg() {
+            m.meta = if m.meta.is_empty() { line } else { format!("{} · {line}", m.meta) };
         }
     }
 
@@ -379,6 +399,8 @@ impl App {
             prompt,
             images: vec![],
             fallback: None,
+            quick_model: None,
+            router_model: None,
         }));
         true
     }
@@ -474,11 +496,28 @@ impl App {
             self.copilot.msgs.push(m);
             return;
         }
+        if self.over_budget(&model) {
+            let mut m = Msg::new(
+                Role::Note,
+                format!(
+                    "This month's cloud budget ({}) is used up. Raise it in ⚙ settings, or pick a local model.",
+                    crate::routing::dollars(self.copilot.settings.budget_usd)
+                ),
+            );
+            m.error = true;
+            self.copilot.msgs.push(m);
+            return;
+        }
         let vision_model = if pictures.is_empty() { None } else { self.copilot.vision_model(&model) };
         let scene = cp::describe_scene(&self.doc, &self.sel);
         let mut m = Msg::new(Role::Ai, "");
         m.streaming = true;
         m.status = "Starting…".into();
+        // system prompt (~9k chars) + scene + history + request
+        let chars = 9000 + scene.len() + text.len() + self.copilot.history.iter().map(|h| h.content.len()).sum::<usize>();
+        if let Some(est) = self.estimate(&model, chars) {
+            m.meta = format!("≈ {} est.", crate::routing::dollars(est));
+        }
         self.copilot.msgs.push(m);
         self.copilot.busy = true;
         self.copilot.before = Some(self.doc.clone());
@@ -486,6 +525,7 @@ impl App {
         self.copilot.turn_model = model.clone();
         self.copilot.turn_prompt = text.clone();
         let fallback = if orr::is_remote(&model) { None } else { llm::pick_smaller(&self.copilot.local, &model) };
+        let no_pictures = pictures.is_empty();
         self.copilot.client.send(Request::Chat(llm::ChatReq {
             model,
             vision_model,
@@ -494,6 +534,10 @@ impl App {
             prompt: text,
             images: pictures.into_iter().map(|a| a.b64).collect(),
             fallback,
+            quick_model: (self.copilot.settings.route_quick && no_pictures)
+                .then(|| Some(self.copilot.settings.quick_model.clone()).filter(|q| !q.is_empty()).or_else(|| llm::pick_quick(&self.copilot.local)))
+                .flatten(),
+            router_model: Some(self.copilot.settings.router_model.clone()).filter(|r| !r.is_empty()),
         }));
     }
 
@@ -749,6 +793,7 @@ impl App {
         {
             self.copilot.save_settings();
         }
+        self.routing_settings(ui);
         if ui.toggle_value(&mut self.copilot.browse, "Browse cloud models…").clicked() && self.copilot.browse && self.copilot.remote.is_empty() && !self.copilot.remote_loading {
             self.copilot.remote_loading = true;
             self.copilot.client.send(Request::ListRemote);
