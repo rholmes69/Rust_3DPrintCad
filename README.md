@@ -33,6 +33,14 @@ Add `-- --demo` to start with a sample scene.
 - Text (T) in any installed font, SVG import, and a sketch tool (K) that extrudes a drawn outline.
 - Generators: gear, bolt, nut, spring, print-in-place hinge, box with lid, honeycomb, rounded box, countersink.
 
+## Voice Copilot
+
+Press **Talk** under the Copilot's input and say a request ("add a twenty millimetre cube", "make the hole bigger").
+**Hands-free** keeps listening after each answer until you say "stop listening". Speech is recognised offline by
+the engine built into Windows; common mis-hearings are fixed ("queue" becomes "cube", "whole" becomes "hole",
+"sixty by forty by four" becomes "60 x 40 x 4") and the Copilot says what it changed (turn that off under Voice in
+its settings).
+
 ## AI agents (MCP server)
 
 Turn on **Let AI agents use TinkerRust** in the Copilot's settings (or start with `--mcp`). The app then serves the

@@ -77,7 +77,7 @@ the same JSON command language.
 - **Model benchmark panel:** runs a fixed set of design prompts on chosen models and scores them by whether the
   checks pass, plus speed and cost. This helps you pick the best model for your hardware or budget.
 
-## 9. Voice Copilot
+## 9. Voice Copilot: done with Windows' built-in offline recognizer instead of Whisper (no model download or native build)
 
 Push-to-talk (or hands-free) with local Whisper speech-to-text, fixes for common 3D-term mishearings ("queue" to
 "cube"), and spoken confirmations ("Added a 5 mm hole"). This is useful when your hands are busy measuring a real

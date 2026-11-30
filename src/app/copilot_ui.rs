@@ -822,6 +822,7 @@ impl App {
         }
         self.routing_settings(ui);
         self.mcp_settings(ui);
+        self.voice_settings(ui);
         if ui.toggle_value(&mut self.copilot.browse, "Browse cloud models…").clicked() && self.copilot.browse && self.copilot.remote.is_empty() && !self.copilot.remote_loading {
             self.copilot.remote_loading = true;
             self.copilot.client.send(Request::ListRemote);
@@ -1028,10 +1029,12 @@ impl App {
                 {
                     send = true;
                 }
+                self.voice_buttons(ui);
                 if self.copilot.busy {
                     ui.weak("Changes appear as they arrive");
                 }
             });
+            self.voice_status(ui);
         });
         ui.add_space(2.0);
         if send && !self.copilot.busy {
