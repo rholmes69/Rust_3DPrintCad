@@ -62,7 +62,7 @@ undo step. Rust Blender's reviewer stage is the reference.
 - **Smart snap:** to faces, edges and centres.
 - **Align tool:** clickable dots like TinkerCad's, plus "distribute evenly".
 
-## 7. MCP server for external AI agents
+## 7. MCP server for external AI agents: done (streamable HTTP on 127.0.0.1:47801, all six tools)
 
 Run a local Model Context Protocol server on 127.0.0.1 with these tools: `run_commands`, `get_scene`,
 `check_scene`, `ask_copilot`, `render_image`, `export_stl`. Claude Desktop, Claude Code, Cursor and VS Code

@@ -33,6 +33,20 @@ Add `-- --demo` to start with a sample scene.
 - Text (T) in any installed font, SVG import, and a sketch tool (K) that extrudes a drawn outline.
 - Generators: gear, bolt, nut, spring, print-in-place hinge, box with lid, honeycomb, rounded box, countersink.
 
+## AI agents (MCP server)
+
+Turn on **Let AI agents use TinkerRust** in the Copilot's settings (or start with `--mcp`). The app then serves the
+Model Context Protocol on `http://127.0.0.1:47801/mcp` (this computer only; requests from web pages are refused),
+so Claude Code, Claude Desktop, Cursor or VS Code agents can design in the open window:
+
+```
+claude mcp add --transport http tinkerrust http://127.0.0.1:47801/mcp
+```
+
+Tools: `get_scene`, `run_commands` (the Copilot's JSON command language; one undo step per call),
+`check_scene` (printability), `ask_copilot` (hand a request to the built-in Copilot and wait for it),
+`render_image` (PNG of the 3D view) and `export_stl`. Every call shows up in the Copilot chat.
+
 ## Routing, cost and benchmark
 
 In the Copilot's settings (gear button) under **Routing & cost**:

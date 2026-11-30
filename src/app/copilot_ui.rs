@@ -190,6 +190,10 @@ impl Copilot {
                 s.model = Settings::load().model;
             }
         }
+        // nor a --mcp switch
+        if std::env::args().any(|a| a == "--mcp") {
+            s.mcp_enabled = Settings::load().mcp_enabled;
+        }
         s.save();
     }
 }
@@ -312,6 +316,29 @@ impl App {
                 }
             }
         }
+    }
+
+    /// A note in the chat (e.g. what an external agent did), with optional log lines.
+    pub(super) fn copilot_note(&mut self, text: String, log: Vec<String>) {
+        let mut m = Msg::new(Role::Note, text);
+        m.log = log
+            .into_iter()
+            .map(|l| (if l.starts_with("error") || l.starts_with("skipped") { LogKind::Err } else if l.starts_with("warning") { LogKind::Warn } else { LogKind::Ok }, l))
+            .collect();
+        self.copilot.msgs.push(m);
+    }
+
+    /// The Copilot's latest answer and what it changed (for ask_copilot).
+    pub(super) fn copilot_last_answer(&self) -> String {
+        let Some(m) = self.copilot.msgs.iter().rev().find(|m| matches!(m.role, Role::Ai) || m.error) else {
+            return "(no answer)".into();
+        };
+        let mut s = m.text.clone();
+        for (_, l) in &m.log {
+            s.push_str("\n- ");
+            s.push_str(l);
+        }
+        s
     }
 
     /// Add "1234 tokens · $0.002" to the answer being streamed.
@@ -794,6 +821,7 @@ impl App {
             self.copilot.save_settings();
         }
         self.routing_settings(ui);
+        self.mcp_settings(ui);
         if ui.toggle_value(&mut self.copilot.browse, "Browse cloud models…").clicked() && self.copilot.browse && self.copilot.remote.is_empty() && !self.copilot.remote_loading {
             self.copilot.remote_loading = true;
             self.copilot.client.send(Request::ListRemote);

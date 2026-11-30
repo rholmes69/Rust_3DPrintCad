@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 mod copilot_ui;
 mod library_ui;
+mod mcp_ui;
 mod multiview_ui;
 mod routing_ui;
 mod print_ui;
@@ -212,6 +213,7 @@ pub struct App {
     lib: library_ui::LibState,
     mv: multiview_ui::MvState,
     bench: routing_ui::BenchState,
+    mcp: mcp_ui::McpState,
 }
 
 impl App {
@@ -253,7 +255,11 @@ impl App {
             lib: Default::default(),
             mv: Default::default(),
             bench: Default::default(),
+            mcp: Default::default(),
         };
+        if std::env::args().any(|a| a == "--mcp") {
+            app.copilot.settings.mcp_enabled = true;
+        }
         if let Some(p) = crate::print::printer(&app.copilot.settings.printer) {
             app.grid_half = p.bed[0].max(p.bed[1]) / 2.0;
         }
@@ -2424,6 +2430,8 @@ impl eframe::App for App {
         }
         self.copilot_poll();
         self.handle_screenshots(ctx);
+        self.mcp_sync(ctx);
+        self.mcp_poll(ctx);
         self.autosave_tick();
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);

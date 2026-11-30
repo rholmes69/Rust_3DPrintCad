@@ -23,9 +23,8 @@ ttf-parser = "0.25"
 earcutr = "0.4"
 svgtypes = "0.15"
 roxmltree = "0.20"
-
-[dev-dependencies]
 tiny_http = "0.12"
+
 
 [profile.dev]
 opt-level = 1
