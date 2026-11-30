@@ -18,7 +18,7 @@ dedicated workflow for reverse-engineering real parts.
   its own named group, so parts can be adjusted or printed separately.
 - **Builds on:** `llm::describe`, picture attachments, `copilot::apply`, and the `ChatReq.images` list.
 
-## 2. "Check & fix" agent loop
+## 2. "Check & fix" agent loop: done
 
 After an AI build, run geometry checks:
 
@@ -32,14 +32,14 @@ After an AI build, run geometry checks:
 The findings and bounding boxes go back to the model, which sends fixes, for up to 2 rounds. All of it stays one
 undo step. Rust Blender's reviewer stage is the reference.
 
-## 3. Text, SVG and sketch shapes
+## 3. Text, SVG and sketch shapes: done
 
 - **Text shape:** TTF/OTF outlines via `ttf-parser`, triangulated and extruded, with font, size and depth.
   This is one of TinkerCad's most-used shapes (name tags, signs).
 - **SVG import:** extrude logos and paths.
 - **Sketch tool:** draw a closed polygon or spline on the workplane, then extrude or revolve it.
 
-## 4. Parametric shape generators (and AI-written ones)
+## 4. Parametric shape generators (and AI-written ones): done (9 built-in generators; AI-written ones still to do)
 
 - **Built-in generators:** gear (module, teeth), threaded rod and nut (metric pitch), spring, hinge, box with
   snap lid, honeycomb panel, rounded box (fillet radius), countersunk screw hole.
@@ -55,7 +55,7 @@ undo step. Rust Blender's reviewer stage is the reference.
 - Split a part for printing.
 - **3MF export** with per-part colours, so multicolour groups go straight to a multi-material slicer.
 
-## 6. TinkerCad workflow tools: workplane and ruler
+## 6. TinkerCad workflow tools: workplane and ruler: done
 
 - **Workplane tool:** drop the workplane onto any face to build on slanted surfaces.
 - **Ruler:** place it to see and type exact distances between shapes.

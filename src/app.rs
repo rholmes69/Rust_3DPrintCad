@@ -13,6 +13,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 mod copilot_ui;
+mod tools;
+
+use tools::Tool;
 
 const SNAPS: &[f32] = &[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
 const AXIS_COLORS: [Color32; 3] = [
@@ -86,7 +89,15 @@ enum Drag {
     None,
     Orbit,
     Pan,
-    Move { plane_z: f32, start_hit: Vec3, starts: Vec<(u64, Vec3)>, changed: bool },
+    Move {
+        normal: Vec3,
+        start_hit: Vec3,
+        starts: Vec<(u64, Vec3)>,
+        changed: bool,
+        /// selection box at the start and the other objects' boxes, for smart snapping
+        sel_box: Option<(Vec3, Vec3)>,
+        others: Vec<(Vec3, Vec3)>,
+    },
     Resize { id: u64, sx: i32, sy: i32, start: Xform, changed: bool },
     Height { id: u64, start: Xform, offset: f32, changed: bool },
     Lift { starts: Vec<(u64, f32)>, origin: Vec3, s0: f32, dz: f32, changed: bool },
@@ -157,6 +168,7 @@ enum Action {
     Ungroup,
     Duplicate,
     Delete,
+    Distribute(usize),
 }
 
 pub struct App {
@@ -180,6 +192,14 @@ pub struct App {
     title: String,
     dirty: bool,
     copilot: copilot_ui::Copilot,
+    /// Current workplane (identity = the ground grid).
+    wp: Mat4,
+    tool: Tool,
+    ruler: Option<Vec3>,
+    /// Smart-snap guide lines shown while moving.
+    guides: Vec<(Vec3, Vec3)>,
+    /// Sketch tool points (workplane-local mm).
+    sketch: Vec<[f32; 2]>,
 }
 
 impl App {
@@ -211,6 +231,11 @@ impl App {
             title: String::new(),
             dirty: false,
             copilot: copilot_ui::Copilot::new(&cc.egui_ctx),
+            wp: Mat4::IDENTITY,
+            tool: Tool::None,
+            ruler: None,
+            guides: Vec::new(),
+            sketch: Vec::new(),
         };
         if std::env::args().any(|a| a == "--demo") {
             app.load_demo();
@@ -535,6 +560,79 @@ impl App {
         self.status = format!("Click on the workplane to place the {}. Esc to cancel.", d.label);
     }
 
+    fn start_placing_shape(&mut self, mut s: Shape, what: &str) {
+        s.ensure_mesh();
+        self.tool = Tool::None;
+        self.placing = Some(s);
+        self.status = format!("Click on the workplane to place the {what}. Esc to cancel.");
+    }
+
+    fn add_generator(&mut self, g: crate::generators::GenKind) {
+        match Shape::new_gen(0, g, g.defaults()) {
+            Ok(s) => self.start_placing_shape(s, &format!("{} (change its settings in the Inspector)", g.label())),
+            Err(e) => self.status = format!("{} failed: {e}", g.label()),
+        }
+    }
+
+    fn add_text(&mut self) {
+        match Shape::new_text(0, "TEXT", crate::outline::DEFAULT_FONT, 10.0, 5.0) {
+            Ok(s) => self.start_placing_shape(s, "text (edit the words in the Inspector)"),
+            Err(e) => self.status = format!("Text unavailable: {e}"),
+        }
+    }
+
+    /// Import an SVG as an extruded outline (asks for a file when `path` is None).
+    fn import_svg(&mut self, path: Option<PathBuf>, bytes: Option<Vec<u8>>) {
+        let (name, data) = match (path, bytes) {
+            (p, Some(b)) => (p.and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string())), b),
+            (Some(p), None) => match std::fs::read(&p) {
+                Ok(b) => (p.file_stem().map(|s| s.to_string_lossy().to_string()), b),
+                Err(e) => {
+                    self.status = format!("Can't read {}: {e}", p.display());
+                    return;
+                }
+            },
+            (None, None) => {
+                let Some(p) = rfd::FileDialog::new().add_filter("SVG", &["svg"]).pick_file() else {
+                    return;
+                };
+                return self.import_svg(Some(p), None);
+            }
+        };
+        let name = name.unwrap_or_else(|| "SVG".into());
+        let text = String::from_utf8_lossy(&data);
+        let mut rings = match crate::outline::svg_rings(&text) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status = format!("SVG import failed: {e}");
+                return;
+            }
+        };
+        // keep the drawing's own size unless it is tiny or huge; then fit it to 50 mm
+        let (mut mn, mut mx) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for p in rings.iter().flatten() {
+            for k in 0..2 {
+                mn[k] = mn[k].min(p[k]);
+                mx[k] = mx[k].max(p[k]);
+            }
+        }
+        let big = (mx[0] - mn[0]).max(mx[1] - mn[1]);
+        if big > 0.0 && !(2.0..=200.0).contains(&big) {
+            let k = 50.0 / big;
+            for p in rings.iter_mut().flatten() {
+                p[0] *= k;
+                p[1] *= k;
+            }
+        }
+        let n = rings.len();
+        match Shape::new_outline(0, &name, rings, 5.0) {
+            Ok(s) => {
+                self.start_placing_shape(s, &format!("SVG \"{name}\" ({n} outlines)"));
+            }
+            Err(e) => self.status = format!("SVG import failed: {e}"),
+        }
+    }
+
     fn place(&mut self) {
         if let Some(mut g) = self.placing.take() {
             self.checkpoint();
@@ -674,9 +772,17 @@ impl App {
             Key::N if cmd => self.new_doc(),
             Key::E if cmd => self.export_stl(),
             Key::L if cmd => self.copilot.focus(),
+            Key::Delete | Key::Backspace if self.tool == Tool::Sketch => {
+                self.sketch.pop();
+            }
+            Key::Enter if self.tool == Tool::Sketch => self.finish_sketch(),
             Key::Delete | Key::Backspace => self.delete_selected(),
             Key::Escape => {
-                if self.placing.take().is_some() {
+                self.sketch.clear();
+                if self.tool != Tool::None {
+                    self.tool = Tool::None;
+                    self.status = "Tool cancelled".into();
+                } else if self.placing.take().is_some() {
                     self.status = "Placement cancelled".into();
                 } else {
                     self.sel.clear();
@@ -686,6 +792,11 @@ impl App {
             Key::D if !cmd => self.drop_to_workplane(),
             Key::F if !cmd => self.fit_view(),
             Key::M if !cmd => self.mirror(0),
+            Key::W if !cmd => self.set_tool(Tool::Workplane),
+            Key::R if !cmd => self.set_tool(Tool::Ruler),
+            Key::L if !cmd => self.set_tool(Tool::Align),
+            Key::K if !cmd => self.set_tool(Tool::Sketch),
+            Key::T if !cmd => self.add_text(),
             Key::ArrowUp | Key::ArrowDown if cmd => {
                 let s = if key == Key::ArrowUp { step } else { -step };
                 self.nudge(Vec3::new(0.0, 0.0, s));
@@ -823,7 +934,22 @@ impl App {
                 .filter(|s| !s.locked)
                 .map(|s| (s.id, s.pos))
                 .collect();
-            self.drag = Drag::Move { plane_z: hit.z, start_hit: hit, starts, changed };
+            let others = self
+                .doc
+                .shapes
+                .iter()
+                .filter(|s| !s.hidden && !self.sel.contains(&s.id))
+                .map(|s| s.world_bbox())
+                .collect();
+            self.guides.clear();
+            self.drag = Drag::Move {
+                normal: self.wp.z_axis.truncate(),
+                start_hit: hit,
+                starts,
+                changed,
+                sel_box: self.selection_bbox(),
+                others,
+            };
         } else {
             self.drag = Drag::BoxSelect { start: o, cur: o };
         }
@@ -879,20 +1005,31 @@ impl App {
         };
     }
 
-    fn update_drag(&mut self, p: Pos2, view: &View, shift: bool) {
+    fn update_drag(&mut self, p: Pos2, view: &View, mods: Modifiers) {
+        let shift = mods.shift;
         let snap = self.snap;
         let (o, d) = view.ray(p);
+        let wq = self.wp_rotation();
+        let smart = self.wp_is_default() && !mods.command;
+        let tol = (self.cam.dist * 0.006).clamp(0.4, 4.0);
         let doc = &mut self.doc;
         match &mut self.drag {
-            Drag::Move { plane_z, start_hit, starts, changed } => {
-                if let Some(hit) = ray_plane(o, d, Vec3::new(0.0, 0.0, *plane_z), Vec3::Z) {
-                    let mut delta = hit - *start_hit;
-                    delta.x = snapv(delta.x, snap);
-                    delta.y = snapv(delta.y, snap);
-                    delta.z = 0.0;
+            Drag::Move { normal, start_hit, starts, changed, sel_box, others } => {
+                if let Some(hit) = ray_plane(o, d, *start_hit, *normal).or_else(|| ray_plane(o, d, *start_hit, -*normal)) {
+                    // move within the workplane, snapping in its own axes
+                    let local = wq.inverse() * (hit - *start_hit);
+                    let mut delta = wq * Vec3::new(snapv(local.x, snap), snapv(local.y, snap), 0.0);
                     // keep things from flying off to the horizon
                     if delta.length() > 5000.0 {
                         return;
+                    }
+                    self.guides.clear();
+                    if smart {
+                        if let Some(b) = sel_box {
+                            let (d2, g) = tools::smart_snap(*b, others, delta, tol);
+                            delta = d2;
+                            self.guides = g;
+                        }
                     }
                     for (id, sp) in starts.iter() {
                         if let Some(s) = doc.find_mut(*id) {
@@ -995,6 +1132,7 @@ impl App {
     }
 
     fn end_drag(&mut self, view: &View, shift: bool) {
+        self.guides.clear();
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         match drag {
             Drag::BoxSelect { start, cur } => {
@@ -1055,6 +1193,21 @@ impl App {
     }
 
     fn update_placing(&mut self, p: Pos2, view: &View) {
+        if !self.wp_is_default() {
+            let snap = self.snap;
+            if let Some(l) = self.wp_hit_local(view, p) {
+                let w = self.wp.transform_point3(Vec3::new(snapv(l.x, snap), snapv(l.y, snap), 0.0));
+                let q = self.wp_rotation();
+                if let Some(g) = &mut self.placing {
+                    g.pos = w;
+                    g.set_quat(q);
+                }
+            }
+            return;
+        }
+        if let Some(g) = &mut self.placing {
+            g.rot = Vec3::ZERO;
+        }
         let (o, d) = view.ray(p);
         let hit = self
             .pick(view, p)
@@ -1113,12 +1266,14 @@ impl App {
             }
             if resp.dragged_by(PointerButton::Primary) {
                 if let Some(p) = resp.interact_pointer_pos() {
-                    self.update_drag(p, &view, mods.shift);
+                    self.update_drag(p, &view, mods);
                 }
             }
             if resp.clicked() {
                 if let Some(p) = resp.interact_pointer_pos() {
-                    self.click(p, &view, handles.as_ref(), mods.shift);
+                    if !self.tool_click(p, &view) {
+                        self.click(p, &view, handles.as_ref(), mods.shift);
+                    }
                 }
             }
         }
@@ -1147,6 +1302,9 @@ impl App {
             }
         } else if matches!(self.drag, Drag::Move { .. }) {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
+        if matches!(self.tool, Tool::Workplane | Tool::Ruler) && hover.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
 
         // 3D scene
@@ -1184,7 +1342,14 @@ impl App {
                 });
             }
         }
-        let frame = FrameData { vp: view.vp, eye: view.eye, items, grid_half: self.grid_half };
+        let frame = FrameData {
+            vp: view.vp,
+            eye: view.eye,
+            items,
+            grid_half: if self.wp_is_default() { self.grid_half } else { (self.grid_half * 0.5).max(40.0) },
+            grid_model: self.wp,
+            grid_custom: !self.wp_is_default(),
+        };
         let renderer = self.renderer.clone();
         let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
             if let Ok(mut r) = renderer.lock() {
@@ -1365,6 +1530,8 @@ impl App {
             painter.text(tip, Align2::CENTER_CENTER, ["X", "Y", "Z"][i], FontId::proportional(13.0), AXIS_COLORS[i]);
         }
 
+        self.draw_tools_overlay(painter, view, hover);
+
         if self.doc.shapes.is_empty() && self.placing.is_none() {
             painter.text(
                 rect.center_top() + vec2(0.0, 30.0),
@@ -1404,6 +1571,9 @@ impl App {
                     ui.separator();
                     if item(ui, "Import STL...", "") {
                         self.import_stl();
+                    }
+                    if item(ui, "Import SVG...", "") {
+                        self.import_svg(None, None);
                     }
                     if item(ui, "Export STL...", "Ctrl+E") {
                         self.export_stl();
@@ -1543,6 +1713,19 @@ impl App {
                 }
                 ui.toggle_value(&mut self.cam.ortho, "Ortho");
                 ui.separator();
+                for (t, label, tip) in [
+                    (Tool::Workplane, "Workplane", "W: click a face to build on it; click empty space to reset"),
+                    (Tool::Ruler, "Ruler", "R: place a ruler, then edit exact distances in the Inspector"),
+                    (Tool::Align, "Align", "L: click dots to align the selected objects"),
+                ] {
+                    if ui.selectable_label(self.tool == t, label).on_hover_text(tip).clicked() {
+                        self.set_tool(t);
+                    }
+                }
+                if !self.wp_is_default() && ui.small_button("Reset WP").on_hover_text("Put the workplane back on the ground").clicked() {
+                    self.wp = Mat4::IDENTITY;
+                }
+                ui.separator();
                 if ui.button("Export STL").clicked() {
                     self.export_stl();
                 }
@@ -1575,6 +1758,7 @@ impl App {
             Action::Ungroup => self.ungroup_selected(),
             Action::Duplicate => self.duplicate(),
             Action::Delete => self.delete_selected(),
+            Action::Distribute(axis) => self.distribute(axis),
         }
     }
 
@@ -1613,6 +1797,36 @@ impl App {
             });
             if let Some(i) = chosen {
                 self.start_placing(&PALETTE[i]);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("  Text  ").on_hover_text("T: extruded 3D text").clicked() {
+                    self.add_text();
+                }
+                if ui
+                    .selectable_label(self.tool == Tool::Sketch, " Sketch ")
+                    .on_hover_text("K: click points on the workplane, click the first point (or Enter) to extrude")
+                    .clicked()
+                {
+                    self.set_tool(Tool::Sketch);
+                }
+                if ui.button(" SVG... ").on_hover_text("Import an SVG drawing as an extruded shape").clicked() {
+                    self.import_svg(None, None);
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Generators").strong());
+            let mut gen_pick = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for g in crate::generators::GenKind::ALL {
+                    if ui.button(g.label()).on_hover_text(g.tip()).clicked() {
+                        gen_pick = Some(g);
+                    }
+                }
+            });
+            if let Some(g) = gen_pick {
+                self.add_generator(g);
             }
             ui.add_space(8.0);
             ui.separator();
@@ -1763,6 +1977,80 @@ impl App {
                     mesh_dirty |= ui.add(egui::Slider::new(ratio, lo..=hi).text(label).max_decimals(2)).changed();
                 }
             }
+            let mut text_dirty = false;
+            let mut gen_dirty: Option<Vec<f32>> = None;
+            match &mut s.kind {
+                ShapeKind::Text { text, font } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Text");
+                        text_dirty |= ui.add(egui::TextEdit::singleline(text).desired_width(190.0)).changed();
+                    });
+                    let shown = crate::outline::FONTS
+                        .iter()
+                        .find(|(_, f)| f == font)
+                        .map(|(n, _)| n.to_string())
+                        .unwrap_or_else(|| font.clone());
+                    egui::ComboBox::from_label("Font").selected_text(shown).show_ui(ui, |ui| {
+                        for (n, f) in crate::outline::FONTS {
+                            text_dirty |= ui.selectable_value(font, f.to_string(), *n).changed();
+                        }
+                    });
+                }
+                ShapeKind::Outline { rings } => {
+                    ui.label(format!("Extruded outline: {} closed rings", rings.len()));
+                }
+                ShapeKind::Gen { gen, params } => {
+                    let g = *gen;
+                    ui.label(egui::RichText::new(format!("{} settings (mm)", g.label())).strong());
+                    let old = params.clone();
+                    egui::Grid::new("gen_params").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
+                        for (i, d) in g.params().iter().enumerate() {
+                            if params.len() <= i {
+                                params.push(d.default);
+                            }
+                            ui.label(d.label);
+                            let dv = egui::DragValue::new(&mut params[i]).range(d.min..=d.max);
+                            let dv = if d.int { dv.speed(0.1).max_decimals(0) } else { dv.speed(0.05).max_decimals(2) };
+                            if ui.add(dv).changed() {
+                                params[i] = crate::generators::clamp_param(d, params[i]);
+                                gen_dirty = Some(old.clone());
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    if ui.small_button("Reset settings").clicked() {
+                        *params = g.defaults();
+                        gen_dirty = Some(old);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(old) = gen_dirty {
+                if let ShapeKind::Gen { gen, params } = &s.kind {
+                    let (g, p) = (*gen, params.clone());
+                    match crate::generators::gen_mesh(g, &p) {
+                        Ok((_, new_ext)) => {
+                            // keep any stretching the user applied on top of the natural size
+                            let scale = crate::generators::gen_mesh(g, &old).map(|r| s.size / r.1).unwrap_or(Vec3::ONE);
+                            s.size = (new_ext * scale).max(Vec3::splat(0.1));
+                            self.status.clear();
+                        }
+                        Err(e) => self.status = format!("{}: {e}", g.label()),
+                    }
+                    s.invalidate();
+                    s.ensure_mesh();
+                    changed = true;
+                }
+            }
+            if text_dirty {
+                s.invalidate();
+                s.ensure_mesh();
+                // keep letter proportions: width follows the new text at the same height
+                if let Some(a) = s.text_aspect() {
+                    s.size.x = (s.size.y * a).max(0.1);
+                }
+                changed = true;
+            }
             if mesh_dirty {
                 s.invalidate();
                 s.ensure_mesh();
@@ -1844,6 +2132,14 @@ impl App {
                     }
                 });
             }
+            ui.horizontal(|ui| {
+                ui.label("Distribute");
+                for axis in 0..3 {
+                    if ui.button(["X", "Y", "Z"][axis]).on_hover_text("Even gaps between 3+ objects").clicked() {
+                        action = Some(Action::Distribute(axis));
+                    }
+                }
+            });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 for (i, n) in ["Mirror X", "Mirror Y", "Mirror Z"].iter().enumerate() {
@@ -1854,6 +2150,13 @@ impl App {
             });
             if ui.button("Drop to workplane").clicked() {
                 action = Some(Action::Drop);
+            }
+        }
+
+        if let [id] = self.sel.as_slice() {
+            let id = *id;
+            if self.ruler.is_some() && self.ruler_inspector(ui, id) {
+                changed = true;
             }
         }
 
@@ -2002,6 +2305,9 @@ Handles
 Keys
   Ctrl+G / Ctrl+Shift+G: group / ungroup
   H: hole/solid   D: drop   F: fit view
+  W: workplane on a face   R: ruler   L: align dots
+  T: text   K: sketch (Enter finishes, Backspace undoes a point)
+  Ctrl while dragging: no smart snapping
   Arrows: nudge (Ctrl+Up/Down: raise/lower)
   Ctrl+D duplicate, Ctrl+C/V, Del, Ctrl+Z/Y
   Ctrl+L: AI Copilot (drop pictures on it)";

@@ -26,6 +26,9 @@ pub struct FrameData {
     pub eye: Vec3,
     pub items: Vec<DrawItem>,
     pub grid_half: f32,
+    /// Workplane frame the grid is drawn in (identity = the ground).
+    pub grid_model: Mat4,
+    pub grid_custom: bool,
 }
 
 struct GpuMesh {
@@ -96,17 +99,19 @@ void main() {
 const GRID_VS: &str = r#"#version 330 core
 layout(location = 0) in vec2 a_pos;
 uniform mat4 u_vp;
+uniform mat4 u_model;
 uniform float u_half;
 out vec2 v_xy;
 void main() {
     v_xy = a_pos * u_half;
-    gl_Position = u_vp * vec4(v_xy, -0.02, 1.0);
+    gl_Position = u_vp * u_model * vec4(v_xy, -0.02, 1.0);
 }
 "#;
 
 const GRID_FS: &str = r#"#version 330 core
 in vec2 v_xy;
 uniform float u_half;
+uniform float u_custom;
 out vec4 frag;
 float grid(vec2 c, float s, float w) {
     vec2 q = c / s;
@@ -118,7 +123,7 @@ float grid(vec2 c, float s, float w) {
     return l * fade;
 }
 void main() {
-    vec3 c = vec3(0.80, 0.87, 0.96);
+    vec3 c = mix(vec3(0.80, 0.87, 0.96), vec3(0.99, 0.88, 0.74), u_custom);
     c = mix(c, vec3(0.64, 0.74, 0.88), grid(v_xy, 1.0, 1.0) * 0.8);
     c = mix(c, vec3(0.42, 0.55, 0.76), grid(v_xy, 10.0, 1.4));
     float edge = max(abs(v_xy.x), abs(v_xy.y));
@@ -241,6 +246,8 @@ impl Renderer {
             let gl_loc = |n: &str| gl.get_uniform_location(self.grid_prog, n);
             gl.uniform_matrix_4_f32_slice(gl_loc("u_vp").as_ref(), false, &f.vp.to_cols_array());
             gl.uniform_1_f32(gl_loc("u_half").as_ref(), f.grid_half);
+            gl.uniform_matrix_4_f32_slice(gl_loc("u_model").as_ref(), false, &f.grid_model.to_cols_array());
+            gl.uniform_1_f32(gl_loc("u_custom").as_ref(), if f.grid_custom { 1.0 } else { 0.0 });
             gl.bind_vertex_array(Some(self.grid_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
 

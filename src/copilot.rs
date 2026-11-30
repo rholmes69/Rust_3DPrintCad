@@ -49,6 +49,15 @@ pub struct Command {
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
+    /// Words for a "text" shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Font file for a "text" shape (e.g. "arialbd.ttf").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    /// Settings for a generator shape, e.g. {"teeth": 24, "bore": 6}.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
 }
 
 impl Command {
@@ -69,7 +78,8 @@ pub const ACTIONS: &[&str] = &[
 
 pub const SHAPES: &[&str] = &[
     "box", "cylinder", "sphere", "cone", "pyramid", "roof", "wedge", "half_sphere", "torus", "tube",
-    "polygon", "star",
+    "polygon", "star", "text", "gear", "bolt", "nut", "spring", "hinge", "box_with_lid", "honeycomb",
+    "rounded_box", "countersink",
 ];
 
 /// JSON schema for Ollama's structured output.
@@ -101,7 +111,10 @@ pub fn command_schema() -> Value {
                         "number": {"type": "number"},
                         "axis": {"type": "string", "enum": ["x", "y", "z"]},
                         "mode": {"type": "string", "enum": ["min", "center", "max"]},
-                        "view": {"type": "string", "enum": ["home", "top", "front", "right", "fit"]}
+                        "view": {"type": "string", "enum": ["home", "top", "front", "right", "fit"]},
+                        "text": {"type": "string"},
+                        "font": {"type": "string"},
+                        "params": {"type": "object"}
                     },
                     "required": ["action"]
                 }
@@ -132,6 +145,10 @@ half_sphere (dome), torus (ring; size z = tube thickness), tube (hollow cylinder
 of the radius, 0.02-0.95), polygon (prism; sides = number of sides, 6 = hexagon), star (sides = points, ratio = inner
 radius 0.1-0.95). Round shapes: sides = smoothness (default 32; 64 for large parts). Cone: ratio = top radius / bottom
 radius (0 = pointed).
+TEXT: {{"action":"add","shape":"text","text":"HELLO","size":[0,10,3],"position":[0,-20,0]}} makes raised letters lying
+on the workplane: size y = letter height, size z = thickness, size x = total width (0 = automatic from the letters).
+Optional "font": arialbd.ttf (default), arial.ttf, impact.ttf, consola.ttf, georgiab.ttf, comic.ttf, verdana.ttf.
+Engraved text = a text hole sunk ~1 mm into the top face, then group it with the solid.
 
 HOLES: any shape can be a hole ("hole": true). A hole only cuts material once it is GROUPED with the solids: add the
 solid part(s), add the hole shape(s) overlapping them, then {{"action":"group","targets":[names...],"name":"..."}}.
@@ -164,8 +181,14 @@ made) or a kind such as "holes", "cylinders". Give every part a clear, unique na
 answer can be targeted by name. Compute coordinates yourself for patterns (e.g. 6 holes on a circle of radius r:
 x = r*cos(a), y = r*sin(a)). Keep designs printable: parts touch or overlap, nothing floats, walls at least 1.2 mm.
 
+GENERATORS: ready-made parametric parts. {{"action":"add","shape":"gear","params":{{"teeth":24,"bore":6}},"position":[0,0,0]}}
+Give only the params you need (the rest use these defaults, all in mm); "size" is not needed because the params set
+the real dimensions. A countersink is a hole: put its top at the surface it cuts and group it with the solid.
+{gens}
+
 CURRENT DESIGN:
-{scene}"##
+{scene}"##,
+        gens = crate::generators::prompt_help()
     )
 }
 
@@ -185,6 +208,9 @@ pub fn describe_scene(doc: &Document, sel: &[u64]) -> String {
             ShapeKind::Prim { kind, .. } => shape_word(*kind).to_string(),
             ShapeKind::Group { children, .. } => format!("group of {}", children.len()),
             ShapeKind::Imported { .. } => "imported mesh".into(),
+            ShapeKind::Text { text, .. } => format!("text {:?}", text),
+            ShapeKind::Outline { rings } => format!("extruded outline ({} rings)", rings.len()),
+            ShapeKind::Gen { gen, params } => format!("{} generator ({})", gen.key(), gen.summary(params)),
         };
         out += &format!(
             "- \"{}\" {}{} color {} position [{}] size [{}] rotation [{}] bbox x {:.1}..{:.1} y {:.1}..{:.1} z {:.1}..{:.1}{}{}\n",
@@ -816,6 +842,87 @@ fn clamp_ratio(kind: PrimKind, v: f32) -> f32 {
 pub fn apply(doc: &mut Document, sel: &mut Vec<u64>, last: &mut Vec<u64>, c: &Command) -> Result<(String, Effect), String> {
     let action = c.action.trim().to_lowercase();
     let r = match action.as_str() {
+        "add" if c.shape.as_deref().and_then(crate::generators::GenKind::from_key).is_some() => {
+            let g = crate::generators::GenKind::from_key(c.shape.as_deref().unwrap_or_default()).unwrap();
+            let params = g.params_from_json(c.params.as_ref());
+            let id = doc.alloc_id();
+            let mut s = Shape::new_gen(id, g, params)?;
+            if let Some(sz) = vec3(&c.size, f32::NAN) {
+                // only explicit positive sizes stretch the part; the params already set its real size
+                for k in 0..3 {
+                    if sz[k].is_finite() && sz[k] > 0.0 {
+                        s.size[k] = sz[k];
+                    }
+                }
+            }
+            if let Some(h) = c.hole {
+                s.hole = h;
+                if h {
+                    s.color = HOLE_COLOR;
+                }
+            }
+            if let Some(col) = c.color.as_deref().and_then(parse_color) {
+                s.color = col;
+            }
+            let axis = c.axis.as_deref().filter(|a| axis_rotation(a).is_some());
+            if let Some(r) = vec3(&c.rotation, 0.0) {
+                s.rot = r;
+            } else if let Some(r) = axis.and_then(axis_rotation) {
+                s.rot = r;
+            }
+            if let Some(ctr) = vec3(&c.center, 0.0) {
+                s.pos = pos_for_center(&s, ctr);
+            } else if let Some(p) = vec3(&c.position, 0.0).or_else(|| vec3(&c.vector, 0.0)) {
+                s.pos = p;
+            }
+            let base = c.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.label().to_string());
+            s.name = unique_name(doc, &base, None);
+            let msg = format!("added {} \"{}\" {:.0}x{:.0}x{:.0} mm", g.key(), s.name, s.size.x, s.size.y, s.size.z);
+            doc.shapes.push(s);
+            *last = vec![id];
+            *sel = vec![id];
+            (msg, Effect::None)
+        }
+        "add" if c.shape.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("text")) || c.text.is_some() => {
+            let words = c.text.clone().or_else(|| c.name.clone()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "TEXT".into());
+            let font = c
+                .font
+                .clone()
+                .filter(|f| crate::outline::FONTS.iter().any(|(_, ff)| ff.eq_ignore_ascii_case(f)))
+                .unwrap_or_else(|| crate::outline::DEFAULT_FONT.into());
+            let id = doc.alloc_id();
+            let mut s = Shape::new_text(id, &words, &font, 10.0, 3.0)?;
+            let aspect = s.text_aspect().unwrap_or(1.0);
+            if let Some(sz) = vec3(&c.size, f32::NAN) {
+                let h = if sz.y.is_finite() && sz.y > 0.0 { sz.y } else { s.size.y };
+                let t = if sz.z.is_finite() && sz.z > 0.0 { sz.z } else { s.size.z };
+                let w = if sz.x.is_finite() && sz.x > 0.0 { sz.x } else { h * aspect };
+                s.size = Vec3::new(w, h, t).max(Vec3::splat(0.1));
+            }
+            let hole = c.hole.unwrap_or(false);
+            s.hole = hole;
+            if hole {
+                s.color = HOLE_COLOR;
+            }
+            if let Some(col) = c.color.as_deref().and_then(parse_color) {
+                s.color = col;
+            }
+            if let Some(r) = vec3(&c.rotation, 0.0) {
+                s.rot = r;
+            }
+            if let Some(ctr) = vec3(&c.center, 0.0) {
+                s.pos = pos_for_center(&s, ctr);
+            } else if let Some(p) = vec3(&c.position, 0.0).or_else(|| vec3(&c.vector, 0.0)) {
+                s.pos = p;
+            }
+            let base = c.name.clone().filter(|n| !n.trim().is_empty() && *n != words).unwrap_or_else(|| format!("Text {words}"));
+            s.name = unique_name(doc, &base, None);
+            let msg = format!("added text \"{}\" {:.0}x{:.0}x{:.0} mm", words, s.size.x, s.size.y, s.size.z);
+            doc.shapes.push(s);
+            *last = vec![id];
+            *sel = vec![id];
+            (msg, Effect::None)
+        }
         "add" => {
             let shape = c.shape.as_deref().unwrap_or("box");
             let (kind, preset) = parse_shape(shape).ok_or_else(|| format!("unknown shape \"{shape}\""))?;
@@ -1276,6 +1383,37 @@ mod tests {
             {"action":"group","targets":["Servo Plate","Servo Cutout","Screw Hole 1"]}]}"#);
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(doc.shapes.len(), 1);
+    }
+
+    #[test]
+    fn generator_shapes_from_ai() {
+        let mut doc = Document::default();
+        let (mut sel, mut last) = (vec![], vec![]);
+        let c: Command = serde_json::from_value(json!({"action":"add","shape":"gear","params":{"teeth":30,"module":1},"name":"Drive gear","position":[10,0,0]})).unwrap();
+        let (msg, _) = apply(&mut doc, &mut sel, &mut last, &c).unwrap();
+        assert!(msg.contains("gear"), "{msg}");
+        let s = &doc.shapes[0];
+        assert_eq!(s.name, "Drive gear");
+        assert!((s.size.x - 32.0).abs() < 0.5, "outside diameter {}", s.size.x);
+        assert!(describe_scene(&doc, &[]).contains("teeth=30"));
+        let c: Command = serde_json::from_value(json!({"action":"add","shape":"countersunk hole","center":[0,0,5]})).unwrap();
+        apply(&mut doc, &mut sel, &mut last, &c).unwrap();
+        assert!(doc.shapes[1].hole);
+        assert!(system_prompt("").contains("box_with_lid"));
+    }
+
+    #[test]
+    fn text_shape_from_ai() {
+        let mut doc = Document::default();
+        let (mut sel, mut last) = (vec![], vec![]);
+        let c: Command = serde_json::from_value(json!({"action":"add","shape":"text","text":"HI","size":[0,12,2],"position":[5,0,0]})).unwrap();
+        let (msg, _) = apply(&mut doc, &mut sel, &mut last, &c).unwrap();
+        assert!(msg.contains("HI"), "{msg}");
+        let s = &doc.shapes[0];
+        assert!(matches!(&s.kind, ShapeKind::Text { text, .. } if text == "HI"));
+        assert!((s.size.y - 12.0).abs() < 1e-3 && (s.size.z - 2.0).abs() < 1e-3);
+        assert!(s.size.x > 5.0 && s.size.x < 40.0, "auto width {}", s.size.x);
+        assert!(describe_scene(&doc, &[]).contains("HI"));
     }
 
     #[test]

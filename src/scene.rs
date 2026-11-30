@@ -153,6 +153,12 @@ pub enum ShapeKind {
     Group { children: Vec<Shape>, mats: Vec<[f32; 16]> },
     /// Imported mesh, normalized into the unit box (9 floats per triangle).
     Imported { verts: Vec<f32> },
+    /// Extruded text in a TrueType font (file name in the system font folder).
+    Text { text: String, font: String },
+    /// Extruded 2D outline (SVG import or sketch): closed rings in mm; nesting makes holes.
+    Outline { rings: Vec<Vec<[f32; 2]>> },
+    /// Parametric part (gear, bolt, hinge, ...) rebuilt from its numbers.
+    Gen { gen: crate::generators::GenKind, params: Vec<f32> },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -195,6 +201,73 @@ impl Shape {
             locked: false,
             hidden: false,
             mesh: Some(mesh),
+        }
+    }
+
+    fn blank(id: u64, name: &str, kind: ShapeKind, size: Vec3, color: [f32; 3]) -> Shape {
+        Shape {
+            id,
+            name: name.into(),
+            kind,
+            pos: Vec3::ZERO,
+            rot: Vec3::ZERO,
+            size,
+            mirror: [false; 3],
+            color,
+            hole: false,
+            multicolor: false,
+            locked: false,
+            hidden: false,
+            mesh: None,
+        }
+    }
+
+    /// Extruded text with letters `cap_height` mm tall (capitals) and `depth` mm thick.
+    pub fn new_text(id: u64, text: &str, font: &str, cap_height: f32, depth: f32) -> Result<Shape, String> {
+        let (mesh, ext) = crate::outline::text_mesh(text, font)?;
+        let k = cap_height / 10.0;
+        let mut s = Shape::blank(
+            id,
+            "Text",
+            ShapeKind::Text { text: text.into(), font: font.into() },
+            Vec3::new(ext.x * k, ext.y * k, depth).max(Vec3::splat(0.1)),
+            [0.20, 0.35, 0.80],
+        );
+        s.mesh = Some(mesh);
+        Ok(s)
+    }
+
+    /// Extruded outline at its natural size (rings in mm), `height` mm tall.
+    pub fn new_outline(id: u64, name: &str, rings: Vec<Vec<[f32; 2]>>, height: f32) -> Result<Shape, String> {
+        let (mesh, ext) = crate::outline::outline_mesh(&rings)?;
+        let mut s = Shape::blank(
+            id,
+            name,
+            ShapeKind::Outline { rings },
+            Vec3::new(ext.x, ext.y, height).max(Vec3::splat(0.1)),
+            [0.10, 0.62, 0.62],
+        );
+        s.mesh = Some(mesh);
+        Ok(s)
+    }
+
+    /// Parametric part at its natural size in mm.
+    pub fn new_gen(id: u64, gen: crate::generators::GenKind, params: Vec<f32>) -> Result<Shape, String> {
+        let (mesh, ext) = crate::generators::gen_mesh(gen, &params)?;
+        let mut s = Shape::blank(id, gen.label(), ShapeKind::Gen { gen, params }, ext.max(Vec3::splat(0.1)), gen.color());
+        s.hole = gen.is_hole();
+        if s.hole {
+            s.color = HOLE_COLOR;
+        }
+        s.mesh = Some(mesh);
+        Ok(s)
+    }
+
+    /// Natural width/height ratio of a text shape (for keeping letter proportions).
+    pub fn text_aspect(&self) -> Option<f32> {
+        match &self.kind {
+            ShapeKind::Text { text, font } => crate::outline::text_mesh(text, font).ok().map(|(_, e)| e.x / e.y.max(1e-3)),
+            _ => None,
         }
     }
 
@@ -248,6 +321,17 @@ impl Shape {
         let m = match &mut self.kind {
             ShapeKind::Prim { kind, sides, ratio } => prim_mesh(*kind, *sides, *ratio).0,
             ShapeKind::Imported { verts } => Arc::new(mesh_from_flat(verts)),
+            ShapeKind::Text { text, font } => crate::outline::text_mesh(text, font)
+                .or_else(|_| crate::outline::text_mesh(text, crate::outline::DEFAULT_FONT))
+                .map(|r| r.0)
+                .unwrap_or_else(|_| prim_mesh(PrimKind::Box, 0, 0.0).0),
+            ShapeKind::Outline { rings } => crate::outline::outline_mesh(rings)
+                .map(|r| r.0)
+                .unwrap_or_else(|_| prim_mesh(PrimKind::Box, 0, 0.0).0),
+            ShapeKind::Gen { gen, params } => crate::generators::gen_mesh(*gen, params)
+                .or_else(|_| crate::generators::gen_mesh(*gen, &gen.defaults()))
+                .map(|r| r.0)
+                .unwrap_or_else(|_| prim_mesh(PrimKind::Box, 0, 0.0).0),
             ShapeKind::Group { children, mats } => {
                 let worlds: Vec<Mat4> = mats.iter().map(|m| g * Mat4::from_cols_array(m)).collect();
                 let (tris, _) = csg_children(children, &worlds);

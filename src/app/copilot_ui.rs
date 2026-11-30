@@ -531,6 +531,7 @@ impl App {
             };
             match ext.as_str() {
                 "png" | "jpg" | "jpeg" => self.copilot_attach(ctx, name, &bytes),
+                "svg" => self.import_svg(f.path.clone().or_else(|| Some(PathBuf::from(&name))), Some(bytes)),
                 "stl" => match io::parse_stl(&bytes) {
                     Ok(tris) => {
                         self.checkpoint();

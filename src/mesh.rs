@@ -92,14 +92,19 @@ impl Mesh {
 
     /// Nearest ray hit parameter (both faces count). `d` need not be unit length.
     pub fn raycast(&self, o: Vec3, d: Vec3) -> Option<f32> {
+        self.raycast_face(o, d).map(|(t, _)| t)
+    }
+
+    /// Nearest hit parameter plus the face normal of the triangle that was hit.
+    pub fn raycast_face(&self, o: Vec3, d: Vec3) -> Option<(f32, Vec3)> {
         if !ray_box(o, d, self.bmin - Vec3::splat(1e-4), self.bmax + Vec3::splat(1e-4)) {
             return None;
         }
-        let mut best: Option<f32> = None;
+        let mut best: Option<(f32, Vec3)> = None;
         for t in &self.tris {
             if let Some(h) = ray_tri(o, d, t.v[0].pos, t.v[1].pos, t.v[2].pos) {
-                if best.map_or(true, |b| h < b) {
-                    best = Some(h);
+                if best.map_or(true, |b| h < b.0) {
+                    best = Some((h, t.face_normal()));
                 }
             }
         }
