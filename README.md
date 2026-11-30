@@ -33,6 +33,16 @@ Add `-- --demo` to start with a sample scene.
 - Text (T) in any installed font, SVG import, and a sketch tool (K) that extrudes a drawn outline.
 - Generators: gear, bolt, nut, spring, print-in-place hinge, box with lid, honeycomb, rounded box, countersink.
 
+## History, library and sharing
+
+- **Autosave** every 45 s while there are unsaved changes; after a crash (or quitting without saving) the next start
+  offers to recover the design.
+- **Versions** (File > Versions...): named snapshots with thumbnails, stored inside the `.trd` file. Restore is undoable.
+- **My Library** (palette): save selected objects as a reusable part and place it into any design.
+- **New from template**: keychain tag, phone stand, cable clip, box with lid, gear pair.
+- **Export share bundle**: a folder with the `.trd`, a repaired STL, a colour 3MF and a PNG preview.
+- Saves are atomic (write to a temp file, then rename), so a crash can't corrupt the last good file.
+
 ## Printing
 
 - **Printer presets** (status bar): Bambu, Prusa, Creality, Anycubic, Elegoo and Voron beds. The bed outline turns

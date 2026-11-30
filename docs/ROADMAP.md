@@ -83,7 +83,7 @@ Push-to-talk (or hands-free) with local Whisper speech-to-text, fixes for common
 "cube"), and spoken confirmations ("Added a 5 mm hole"). This is useful when your hands are busy measuring a real
 part.
 
-## 10. Design history, library and sharing
+## 10. Design history, library and sharing: done (autosave/recovery, versions with thumbnails, library, templates, share bundle)
 
 - Named versions and a visual undo-history timeline (thumbnails).
 - Autosave with crash recovery.
