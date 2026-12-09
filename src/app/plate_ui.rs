@@ -27,6 +27,8 @@ pub struct PlateState {
     pub sliced: BTreeMap<usize, Sliced>,
     /// Slice plate 1 as soon as the window opens (`--slice`).
     pub slice_on_start: bool,
+    /// Open the print confirmation once plate 1 is sliced (`--print-plate`; nothing is sent without a click).
+    pub print_on_start: bool,
     slicing: Option<SliceRun>,
     slice_error: Option<String>,
     /// The slicer found on this PC (looked for once).
@@ -277,6 +279,13 @@ impl App {
         let mut slice: Option<Vec<usize>> = None;
         let mut open_slicer = false;
         let mut save_gcode: Option<usize> = None;
+        let mut print_plate: Option<usize> = None;
+        let link = &self.copilot.settings.printer_link;
+        let can_print = link.enabled && link.kind == crate::sdcp::Kind::Carbon2;
+        if self.plate.print_on_start && self.plate.sliced.contains_key(&0) {
+            self.plate.print_on_start = false;
+            print_plate = Some(0);
+        }
         let mut slicer_changed = false;
         let exe = self.slicer_exe();
         let target = slicer::Target::from_settings(&self.copilot.settings);
@@ -350,6 +359,10 @@ impl App {
                         .on_hover_text(format!("{} in {:.0} s with {} / {} / {}. The cost uses the filament profile's price per kg.", r.slicer, r.took, r.profiles.machine, r.profiles.process, r.profiles.filament));
                     if ui.button("Save G-code...").clicked() {
                         save_gcode = Some(st.current);
+                    }
+                    let tip = if can_print { "Upload this plate to the printer and start it, after you confirm" } else { "Needs the Centauri Carbon 2 connected in the Printer window" };
+                    if ui.add_enabled(can_print, egui::Button::new("Print on printer...")).on_hover_text(tip).clicked() {
+                        print_plate = Some(st.current);
                     }
                 });
             }
@@ -493,6 +506,30 @@ impl App {
         }
         if let Some(k) = save_gcode {
             self.save_gcode(k);
+        }
+        if let Some(k) = print_plate {
+            if let Some(r) = self.plate.sliced.get(&k) {
+                let items = self.plate.plates.get(k).map(|v| v.as_slice()).unwrap_or(&[]);
+                let stem = self.design_stem();
+                let bed = self.bed();
+                let plan = super::printer_ui::PrintPlan {
+                    gcode: r.gcode.clone(),
+                    file: crate::cc2::printer_file_name(&format!("{stem} plate {}", k + 1)),
+                    design: stem,
+                    plate: k + 1,
+                    stats: r.stats.clone(),
+                    material: crate::printer::material(&self.copilot.settings.material).name.to_string(),
+                    parts: items.iter().map(|i| i.part.name.clone()).collect(),
+                    outlines: items.iter().map(|i| {
+                        let (a, b, _) = i.part.footprint();
+                        (a, b)
+                    }).collect(),
+                    bed: [bed[0], bed[1]],
+                    level_bed: true,
+                    timelapse: false,
+                };
+                self.ask_to_print(plan);
+            }
         }
         if !open {
             self.plate.open = false;

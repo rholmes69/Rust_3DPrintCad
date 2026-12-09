@@ -1,17 +1,56 @@
-//! The Printer window: a read-only view of the printer on the local network (state, file,
-//! progress, layer, time left, temperatures), the status-bar badge, and a desktop notification
-//! when a print finishes, fails or pauses. The connection is off until the user turns it on.
+//! The Printer window: the printer on the local network (state, file, progress, layer, time left,
+//! temperatures), the status-bar badge, and a desktop notification when a print finishes, fails or
+//! pauses. The connection is off until the user turns it on. On a Centauri Carbon 2 it also
+//! uploads a sliced plate and starts it (always after a confirmation the user clicks), pauses,
+//! resumes and stops, and keeps a print history per design.
 
 use super::App;
+use crate::cc2::{self, Control};
+use crate::history::{self, Entry};
 use crate::sdcp::{self, Event, Found, Kind, Link, Status};
 use eframe::egui::{self, RichText};
-use std::sync::mpsc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// A status colour that reads on the light theme.
-fn ink(r: u8, g: u8, b: u8) -> egui::Color32 {
+pub(super) fn ink(r: u8, g: u8, b: u8) -> egui::Color32 {
     let d = |v: u8| (v as f32 * 0.72) as u8;
     egui::Color32::from_rgb(d(r), d(g), d(b))
+}
+
+/// A sliced plate waiting for the user to confirm the print.
+pub struct PrintPlan {
+    pub gcode: PathBuf,
+    /// The name it gets on the printer.
+    pub file: String,
+    pub design: String,
+    pub plate: usize,
+    pub stats: crate::slicer::Stats,
+    pub material: String,
+    pub parts: Vec<String>,
+    /// The parts' outlines on the plate (mm) and the plate's size, for the preview.
+    pub outlines: Vec<([f32; 2], [f32; 2])>,
+    pub bed: [f32; 2],
+    pub level_bed: bool,
+    pub timelapse: bool,
+}
+
+enum UpMsg {
+    Progress(u64, u64),
+    Done(Result<(), String>),
+}
+
+struct UploadRun {
+    rx: mpsc::Receiver<UpMsg>,
+    cancel: Arc<AtomicBool>,
+    sent: (u64, u64),
+    /// Start the print once it's up.
+    start: bool,
+    entry: Entry,
+    level_bed: bool,
+    timelapse: bool,
 }
 
 #[derive(Default)]
@@ -29,6 +68,32 @@ pub struct PrinterState {
     code_edit: Option<String>,
     finding: Option<mpsc::Receiver<Result<Vec<Found>, String>>>,
     found: Option<Result<Vec<Found>, String>>,
+    /// A print waiting for confirmation.
+    pub plan: Option<PrintPlan>,
+    upload: Option<UploadRun>,
+    /// A start sent to the printer, recorded in the history when the printer accepts it.
+    awaiting_start: Option<Entry>,
+    /// The printer's answer to the last command, or why it wasn't sent.
+    last_reply: Option<String>,
+    /// Stop was clicked once; the second click sends it.
+    confirm_stop: bool,
+    /// The print history (loaded when first shown).
+    history: Option<Vec<Entry>>,
+}
+
+impl PrinterState {
+    /// Sends a command the user clicked for on the live link.
+    pub fn send(&mut self, c: Control) {
+        match &self.link {
+            Some(k) => k.send(c),
+            None => self.last_reply = Some("Not sent: the printer is not connected.".into()),
+        }
+    }
+
+    /// The live status, if a print can be controlled.
+    pub fn status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
 }
 
 impl App {
@@ -77,19 +142,52 @@ impl App {
                     }
                 }
                 Event::Status(s) => {
-                    if l.notify {
-                        if let Some((title, text)) = sdcp::transition(self.printer.status.as_ref(), &s) {
+                    if let Some((title, text)) = sdcp::transition(self.printer.status.as_ref(), &s) {
+                        if l.notify {
                             sdcp::notify(title, &text);
-                            self.status = format!("{title}: {text}");
                         }
+                        self.status = format!("{title}: {text}");
+                        let result = match s.code {
+                            9 => Some("finished"),
+                            14 => Some("failed"),
+                            8 => Some("stopped"),
+                            _ => None,
+                        };
+                        if let Some(r) = result {
+                            let file = self.printer.status.as_ref().map(|p| p.file.clone()).unwrap_or_default();
+                            let mut list = history::load();
+                            if history::finish(&mut list, &file, r) {
+                                let _ = history::save(&list);
+                                self.printer.history = None;
+                            }
+                        }
+                    }
+                    if !s.active() {
+                        self.printer.confirm_stop = false;
                     }
                     self.printer.status = Some(s);
                     self.printer.problem = None;
                     self.printer.updated = Some(Instant::now());
                 }
                 Event::Problem(p) => self.printer.problem = Some(p),
+                Event::Reply { what: "camera", code: 0, .. } => {}
+                Event::Reply { what, code, text } => {
+                    self.printer.last_reply = Some(text.clone());
+                    self.status = text;
+                    if what == "start" {
+                        if let Some(e) = self.printer.awaiting_start.take() {
+                            if code == 0 {
+                                if let Err(err) = history::add(e) {
+                                    self.status = err;
+                                }
+                                self.printer.history = None;
+                            }
+                        }
+                    }
+                }
             }
         }
+        self.poll_upload(ctx);
         if let Some(rx) = &self.printer.finding {
             match rx.try_recv() {
                 Ok(r) => {
@@ -102,10 +200,135 @@ impl App {
         }
     }
 
+    fn poll_upload(&mut self, ctx: &egui::Context) {
+        let Some(run) = &mut self.printer.upload else { return };
+        let mut done = None;
+        for m in run.rx.try_iter() {
+            match m {
+                UpMsg::Progress(a, t) => run.sent = (a, t),
+                UpMsg::Done(r) => done = Some(r),
+            }
+        }
+        let Some(r) = done else {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        };
+        let run = self.printer.upload.take().expect("checked above");
+        match r {
+            Ok(()) if run.start => {
+                self.printer.last_reply = Some(format!("Uploaded {}. Starting the print...", run.entry.file));
+                self.printer.send(Control::Start { file: run.entry.file.clone(), level_bed: run.level_bed, timelapse: run.timelapse });
+                self.printer.awaiting_start = Some(run.entry);
+            }
+            Ok(()) => self.printer.last_reply = Some(format!("Uploaded {} to the printer. Start it from the printer's screen when you're ready.", run.entry.file)),
+            Err(e) => self.printer.last_reply = Some(format!("Upload failed: {e}.")),
+        }
+        self.status = self.printer.last_reply.clone().unwrap_or_default();
+    }
+
+    /// The history list is reloaded the next time it is shown.
+    pub(super) fn printer_history_changed(&mut self) {
+        self.printer.history = None;
+    }
+
+    /// Opens the confirmation for printing a sliced plate.
+    pub(super) fn ask_to_print(&mut self, plan: PrintPlan) {
+        self.printer.plan = Some(plan);
+        self.printer.open = true;
+    }
+
+    fn start_upload(&mut self, ctx: &egui::Context, start: bool) {
+        let Some(plan) = self.printer.plan.take() else { return };
+        let l = self.copilot.settings.printer_link.clone();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (c, stop, gcode, file) = (ctx.clone(), cancel.clone(), plan.gcode.clone(), plan.file.clone());
+        std::thread::spawn(move || {
+            let tx2 = tx.clone();
+            let c2 = c.clone();
+            let progress = move |a: u64, t: u64| {
+                let _ = tx2.send(UpMsg::Progress(a, t));
+                c2.request_repaint();
+            };
+            let r = cc2::upload(&l.host, cc2::UPLOAD_PORT, &l.access_code, &gcode, &file, &progress, &stop);
+            let _ = tx.send(UpMsg::Done(r));
+            c.request_repaint();
+        });
+        let entry = Entry { when: history::now(), design: plan.design.clone(), plate: plan.plate, file: plan.file.clone(), estimate_s: plan.stats.seconds, grams: plan.stats.grams, result: "printing".into(), ..Default::default() };
+        self.printer.last_reply = None;
+        self.printer.upload = Some(UploadRun { rx, cancel, sent: (0, 0), start, entry, level_bed: plan.level_bed, timelapse: plan.timelapse });
+    }
+
+    /// The confirmation before anything goes to the printer.
+    fn print_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(plan) = &mut self.printer.plan else { return };
+        let l = &self.copilot.settings.printer_link;
+        let connected = self.printer.status.is_some() && self.printer.problem.is_none();
+        let busy = self.printer.status.as_ref().is_some_and(|s| s.active()) || self.printer.upload.is_some();
+        let mut go: Option<bool> = None;
+        let mut cancel = false;
+        egui::Window::new("Print on the printer?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let who = if l.name.is_empty() { l.kind.label().to_string() } else { l.name.clone() };
+            ui.label(RichText::new(format!("{} plate {} on {who} at {}", plan.design, plan.plate, l.host)).strong());
+            egui::Grid::new("print_plan").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                ui.label("File");
+                ui.label(&plan.file);
+                ui.end_row();
+                ui.label("Material");
+                ui.label(format!("{} - {:.1} g ({:.2} m)", plan.material, plan.stats.grams, plan.stats.filament_mm / 1000.0));
+                ui.end_row();
+                ui.label("Time");
+                ui.label(format!("{} ({} layers)", crate::slicer::format_duration(plan.stats.seconds), plan.stats.layers));
+                ui.end_row();
+                ui.label("Parts");
+                ui.label(plan.parts.join(", "));
+                ui.end_row();
+            });
+            // the plate from above, front edge at the bottom
+            let side = 180.0;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+            let scale = side / plan.bed[0].max(plan.bed[1]).max(1.0);
+            let p = |q: [f32; 2]| egui::pos2(rect.left() + q[0] * scale, rect.bottom() - q[1] * scale);
+            let painter = ui.painter();
+            painter.rect_filled(egui::Rect::from_two_pos(p([0.0, 0.0]), p(plan.bed)), 3.0, ui.visuals().faint_bg_color);
+            for (a, b) in &plan.outlines {
+                painter.rect_filled(egui::Rect::from_two_pos(p(*a), p(*b)), 2.0, ink(110, 170, 230));
+            }
+            ui.checkbox(&mut plan.level_bed, "Level the bed first (about 3 minutes)");
+            ui.checkbox(&mut plan.timelapse, "Record a timelapse");
+            ui.label(RichText::new("Before you start: the plate is clear and clean, and the right filament is loaded.").color(ink(240, 190, 80)));
+            if !connected {
+                ui.colored_label(ink(240, 90, 90), "The printer is not connected: turn on the connection in the Printer window first.");
+            } else if busy {
+                ui.colored_label(ink(240, 90, 90), "The printer is busy: wait until it is idle.");
+            }
+            ui.horizontal(|ui| {
+                let ok = connected && !busy && l.kind == Kind::Carbon2;
+                if ui.add_enabled(ok, egui::Button::new(RichText::new("Upload and start print").strong())).clicked() {
+                    go = Some(true);
+                }
+                if ui.add_enabled(ok, egui::Button::new("Upload only")).on_hover_text("Put the file on the printer and start it from the printer's screen").clicked() {
+                    go = Some(false);
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            self.printer.plan = None;
+        } else if let Some(start) = go {
+            self.start_upload(ctx, start);
+        }
+    }
+
     pub(super) fn printer_window(&mut self, ctx: &egui::Context) {
+        self.print_confirmation(ctx);
         if !self.printer.open {
             return;
         }
+        let design = self.design_stem();
+        let mut control: Option<Control> = None;
         let mut open = true;
         let mut changed = false;
         let mut find = false;
@@ -227,16 +450,75 @@ impl App {
                 if let Some(t) = st.updated {
                     ui.label(RichText::new(format!("Updated {:.0} s ago.", t.elapsed().as_secs_f32())).weak());
                 }
+                // print controls (Carbon 2 only; each is one click, stop asks twice)
+                if pl.kind == Kind::Carbon2 && s.active() {
+                    ui.horizontal(|ui| {
+                        if s.code == 6 {
+                            if ui.button("Resume").on_hover_text("Carry on printing (the printer may take a minute or two to answer)").clicked() {
+                                control = Some(Control::Resume);
+                            }
+                        } else if !matches!(s.code, 5 | 7) && ui.button("Pause").clicked() {
+                            control = Some(Control::Pause);
+                        }
+                        if st.confirm_stop {
+                            ui.colored_label(ink(240, 90, 90), "Stop this print? It can't be resumed.");
+                            if ui.button(RichText::new("Yes, stop").color(ink(240, 90, 90))).clicked() {
+                                control = Some(Control::Stop);
+                                st.confirm_stop = false;
+                            }
+                            if ui.button("No").clicked() {
+                                st.confirm_stop = false;
+                            }
+                        } else if s.code != 7 && ui.button("Stop...").clicked() {
+                            st.confirm_stop = true;
+                        }
+                    });
+                }
+            }
+            if let Some(run) = &st.upload {
+                ui.horizontal(|ui| {
+                    let (a, t) = run.sent;
+                    let f = if t > 0 { a as f32 / t as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(f).desired_width(220.0).text(format!("Uploading {:.1} of {:.1} MB", a as f64 / 1e6, t as f64 / 1e6)));
+                    if ui.button("Cancel").clicked() {
+                        run.cancel.store(true, Ordering::Relaxed);
+                    }
+                });
+            }
+            if let Some(r) = &st.last_reply {
+                ui.label(r);
+            }
+            if pl.kind == Kind::Carbon2 {
+                let list = st.history.get_or_insert_with(history::load);
+                let mine: Vec<&Entry> = list.iter().filter(|e| e.design == design).rev().take(20).collect();
+                egui::CollapsingHeader::new(format!("Print history: {design} ({})", mine.len())).id_salt("print_history").show(ui, |ui| {
+                    if mine.is_empty() {
+                        ui.label(RichText::new("No prints of this design yet. Print a sliced plate from the Plate window.").weak());
+                    }
+                    egui::Grid::new("history_grid").num_columns(4).spacing([12.0, 3.0]).striped(true).show(ui, |ui| {
+                        for e in &mine {
+                            ui.label(history::when_text(e.when));
+                            ui.label(format!("plate {}", e.plate));
+                            ui.label(crate::slicer::format_duration(e.estimate_s));
+                            let shots = if e.snapshots.is_empty() { String::new() } else { format!(", {} snapshot(s)", e.snapshots.len()) };
+                            ui.label(format!("{}{shots}", e.result)).on_hover_text(&e.file);
+                            ui.end_row();
+                        }
+                    });
+                });
             }
             ui.separator();
             changed |= ui.checkbox(&mut pl.notify, "Desktop notification when a print finishes, fails or pauses").changed();
             ui.label(
-                RichText::new("Read-only: TinkerRust only asks for the status and never sends a print command. Centauri Carbon: SDCP on port 3030. Centauri Carbon 2: MQTT on port 1883, in LAN Only mode with the access code; it uses one of the few connections the printer allows.")
+                RichText::new("Centauri Carbon 2 (MQTT on port 1883, LAN Only mode, access code): status, and print commands only when you click them. Centauri Carbon (SDCP on port 3030): status only, because its firmware can crash on unexpected commands. The Copilot and MCP never start or stop a print.")
                     .weak(),
             );
         });
         if !open {
             self.printer.open = false;
+        }
+        if let Some(c) = control {
+            self.printer.send(c);
         }
         if self.printer.open && self.printer.status.is_some() {
             // keep "updated n s ago" moving

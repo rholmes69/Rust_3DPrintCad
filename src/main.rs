@@ -3,6 +3,7 @@
 mod app;
 mod camera;
 mod cc2;
+mod history;
 mod copilot;
 mod csg;
 mod generators;
