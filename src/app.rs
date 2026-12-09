@@ -17,11 +17,13 @@ mod library_ui;
 mod mcp_ui;
 mod multiview_ui;
 mod routing_ui;
+mod plate_ui;
 mod print_ui;
 mod tools;
 mod voice_ui;
 
 use tools::Tool;
+pub use plate_ui::export_plates_cli;
 
 const SNAPS: &[f32] = &[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
 const AXIS_COLORS: [Color32; 3] = [
@@ -209,6 +211,7 @@ pub struct App {
     /// Sketch tool points (workplane-local mm).
     sketch: Vec<[f32; 2]>,
     print: print_ui::PrintState,
+    plate: plate_ui::PlateState,
     /// Named versions saved inside the design file.
     versions: Vec<io::Version>,
     lib: library_ui::LibState,
@@ -253,6 +256,7 @@ impl App {
             guides: Vec::new(),
             sketch: Vec::new(),
             print: Default::default(),
+            plate: Default::default(),
             versions: Vec::new(),
             lib: Default::default(),
             mv: Default::default(),
@@ -269,6 +273,9 @@ impl App {
         if std::env::args().any(|a| a == "--demo") {
             app.load_demo();
         }
+        // open print windows at start (handy for testing and for desktop shortcuts)
+        app.plate.open = std::env::args().any(|a| a == "--plate");
+        app.print.fit_open = std::env::args().any(|a| a == "--fit");
         // `tinkerrust design.trd` (also how Explorer's "Open with" passes files)
         let mut skip = false;
         for a in std::env::args().skip(1) {
@@ -607,7 +614,10 @@ impl App {
     }
 
     fn add_generator(&mut self, g: crate::generators::GenKind) {
-        match Shape::new_gen(0, g, g.defaults()) {
+        // new parts get the clearances measured with the fit coupon
+        let mut params = g.defaults();
+        crate::printer::apply_fit(g, &mut params, self.copilot.settings.fit());
+        match Shape::new_gen(0, g, params) {
             Ok(s) => self.start_placing_shape(s, &format!("{} (change its settings in the Inspector)", g.label())),
             Err(e) => self.status = format!("{} failed: {e}", g.label()),
         }
@@ -2459,6 +2469,8 @@ impl eframe::App for App {
         self.copilot_panel(ctx);
         self.inspector(ctx);
         self.print_check_window(ctx);
+        self.fit_window(ctx);
+        self.plate_window(ctx);
         self.recovery_window(ctx);
         self.versions_window(ctx);
         self.save_to_library_window(ctx);

@@ -498,20 +498,24 @@ impl App {
     pub(super) fn templates_menu(&mut self, ui: &mut egui::Ui) {
         for t in crate::templates::TEMPLATES {
             if ui.button(t.name).on_hover_text(t.about).clicked() {
-                self.checkpoint();
-                let mut d = (t.build)();
-                d.normalize_ids();
-                d.ensure_meshes();
-                self.doc = d;
-                self.versions.clear();
-                self.sel.clear();
-                self.path = None;
-                self.dirty = true;
-                self.status = format!("New design from the \"{}\" template", t.name);
-                self.fit_view();
+                self.open_template(t);
                 ui.close_menu();
             }
         }
+    }
+
+    pub(super) fn open_template(&mut self, t: &crate::templates::Template) {
+        self.checkpoint();
+        let mut d = (t.build)();
+        d.normalize_ids();
+        d.ensure_meshes();
+        self.doc = d;
+        self.versions.clear();
+        self.sel.clear();
+        self.path = None;
+        self.dirty = true;
+        self.status = format!("New design from the \"{}\" template", t.name);
+        self.fit_view();
     }
 
     /// Write `<name>.trd`, `.stl`, `.3mf` and a `.png` preview into a folder.

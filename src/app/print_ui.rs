@@ -15,6 +15,9 @@ pub struct PrintState {
     pub check: Option<CheckResult>,
     pub check_open: bool,
     pub split_z: f32,
+    pub fit_open: bool,
+    /// Hole numbers picked on the printed coupon: screw, press fit, sliding fit.
+    fit_holes: [usize; 3],
 }
 
 pub struct CheckResult {
@@ -23,8 +26,6 @@ pub struct CheckResult {
     thin: Option<Arc<Mesh>>,
 }
 
-const OVERHANG_DEG: f32 = 45.0;
-const MIN_WALL: f32 = 1.2;
 
 /// Red/orange marker mesh from selected world-space triangles, nudged off the surface.
 fn marker_mesh(tris: &[T3], idx: &[usize]) -> Option<Arc<Mesh>> {
@@ -49,7 +50,7 @@ impl App {
     }
 
     /// Changes whenever any visible geometry or placement changes.
-    fn doc_key(&self) -> u64 {
+    pub(super) fn doc_key(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for s in &self.doc.shapes {
             (s.id, s.hidden, s.hole, s.mesh.as_ref().map(|m| m.id)).hash(&mut h);
@@ -69,9 +70,11 @@ impl App {
         let mut items = Vec::new();
         let key = self.doc_key();
         if self.print.show_overhangs {
+            let deg = self.copilot.settings.limits().overhang_deg;
+            let key = key ^ deg.to_bits() as u64;
             if self.print.overhang_cache.as_ref().map(|c| c.0) != Some(key) {
                 let tris = Self::all_tris(&print::parts(&self.doc));
-                let idx = print::overhangs(&tris, OVERHANG_DEG, 0.0);
+                let idx = print::overhangs(&tris, deg, 0.0);
                 self.print.overhang_cache = Some((key, marker_mesh(&tris, &idx)));
             }
             if let Some((_, Some(m))) = &self.print.overhang_cache {
@@ -145,7 +148,8 @@ impl App {
     }
 
     pub(super) fn print_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.checkbox(&mut self.print.show_overhangs, "Show overhangs (> 45°)").clicked() {
+        let deg = self.copilot.settings.limits().overhang_deg;
+        if ui.checkbox(&mut self.print.show_overhangs, format!("Show overhangs (> {deg:.0}°)")).clicked() {
             ui.close_menu();
         }
         if ui.button("Check printability...").clicked() {
@@ -163,6 +167,146 @@ impl App {
             ui.close_menu();
         }
         ui.menu_button("Printer", |ui| self.printer_combo(ui));
+        ui.menu_button("Material", |ui| self.material_combo(ui));
+        if ui.button("Fit calibration...").on_hover_text("Measure how holes and pegs print, with File > New from template > Fit calibration coupon").clicked() {
+            self.print.fit_open = true;
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("Plate layout...").on_hover_text("Lay the parts flat and pack them onto the printer's bed").clicked() {
+            self.plate.open = true;
+            ui.close_menu();
+        }
+    }
+
+    pub(super) fn material_combo(&mut self, ui: &mut egui::Ui) {
+        let cur = self.copilot.settings.material.clone();
+        for m in &crate::printer::MATERIALS {
+            if ui.selectable_label(cur == m.id, m.name).clicked() {
+                self.copilot.settings.material = m.id.to_string();
+                self.copilot.settings.save();
+                self.print.overhang_cache = None;
+                self.status = format!("Material: {}", m.name);
+                ui.close_menu();
+            }
+        }
+    }
+
+    /// Sets new generator settings on a shape, keeping any stretching on top of its natural size.
+    pub(super) fn set_gen_params(s: &mut Shape, new: Vec<f32>) {
+        if let ShapeKind::Gen { gen, params } = &mut s.kind {
+            let g = *gen;
+            let old = std::mem::replace(params, new.clone());
+            if let (Ok((_, a)), Ok((_, b))) = (crate::generators::gen_mesh(g, &old), crate::generators::gen_mesh(g, &new)) {
+                s.size = (b * (s.size / a)).max(Vec3::splat(0.1));
+            }
+            s.invalidate();
+            s.ensure_mesh();
+        }
+    }
+
+    /// Puts the measured fit into the clearances of every top-level generator in the design.
+    fn use_fit_in_design(&mut self) {
+        let fit = self.copilot.settings.fit();
+        let mut todo = vec![];
+        for s in &self.doc.shapes {
+            if let ShapeKind::Gen { gen, params } = &s.kind {
+                let mut p = params.clone();
+                if crate::printer::apply_fit(*gen, &mut p, fit) {
+                    todo.push((s.id, p));
+                }
+            }
+        }
+        if todo.is_empty() {
+            self.status = "No top-level part needed a new clearance.".into();
+            return;
+        }
+        self.checkpoint();
+        for (id, p) in &todo {
+            if let Some(s) = self.doc.find_mut(*id) {
+                Self::set_gen_params(s, p.clone());
+            }
+        }
+        self.dirty = true;
+        self.status = format!("Set the measured clearances on {} part(s).", todo.len());
+    }
+
+    pub(super) fn fit_window(&mut self, ctx: &egui::Context) {
+        if !self.print.fit_open {
+            return;
+        }
+        let mut open = true;
+        let set = &self.copilot.settings;
+        let (printer, material) = (crate::printer::printer_label(&set.printer), crate::printer::material(&set.material).name);
+        let key = crate::printer::fit_key(&set.printer, &set.material);
+        let measured = set.fits.contains_key(&key);
+        let fit = set.fit();
+        let mut save: Option<crate::printer::Fit> = None;
+        let mut forget = false;
+        let mut use_it = false;
+        let mut coupon = false;
+        let h = &mut self.print.fit_holes;
+        for v in h.iter_mut() {
+            *v = (*v).clamp(1, 6);
+        }
+        egui::Window::new("Fit calibration").open(&mut open).default_width(400.0).show(ctx, |ui| {
+            ui.label(egui::RichText::new(format!("{printer}, {material}")).strong());
+            ui.label(if measured {
+                format!("Measured: screw holes +{:.2} mm, press fit {:+.2} mm, sliding fit {:+.2} mm", fit.hole_offset, fit.press, fit.slide)
+            } else {
+                format!("Not measured yet; using press fit {:+.2} mm and sliding fit {:+.2} mm", fit.press, fit.slide)
+            });
+            ui.separator();
+            ui.label("1. Print the fit calibration coupon.");
+            if ui.button("Open the coupon").on_hover_text("Replaces the current design, like File > New from template").clicked() {
+                coupon = true;
+            }
+            ui.label("2. Try an M3 screw and the peg in the holes, then pick the hole numbers:");
+            egui::Grid::new("fit_holes").num_columns(2).show(ui, |ui| {
+                for (i, label) in ["Smallest top-row hole the M3 screw goes through", "Bottom-row hole the peg presses into", "First bottom-row hole the peg slides in freely"].iter().enumerate() {
+                    ui.label(*label);
+                    ui.add(egui::DragValue::new(&mut h[i]).range(1..=6));
+                    ui.end_row();
+                }
+            });
+            match crate::printer::fit_from_coupon(h[0], h[1], h[2]) {
+                Ok(f) => {
+                    ui.label(format!("Gives: screw holes +{:.2} mm, press {:+.2} mm, slide {:+.2} mm", f.hole_offset, f.press, f.slide));
+                    if ui.button(format!("Save for {printer}, {material}")).clicked() {
+                        save = Some(f);
+                    }
+                }
+                Err(e) => {
+                    ui.colored_label(Color32::from_rgb(210, 40, 30), e);
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                use_it = ui.button("Use in this design").on_hover_text("Set the clearance of hinges, nuts, boxes with lids and print-ready parts from the measured fit").clicked();
+                if measured && ui.button("Forget the measurement").clicked() {
+                    forget = true;
+                }
+            });
+            ui.label(egui::RichText::new("New parts from the palette use the measured fit automatically.").weak());
+        });
+        self.print.fit_open = open;
+        if let Some(f) = save {
+            self.copilot.settings.fits.insert(key.clone(), f);
+            self.copilot.settings.save();
+            self.status = format!("Saved the fit for {printer}, {material}.");
+        }
+        if forget {
+            self.copilot.settings.fits.remove(&key);
+            self.copilot.settings.save();
+        }
+        if use_it {
+            self.use_fit_in_design();
+        }
+        if coupon {
+            if let Some(t) = crate::templates::TEMPLATES.iter().find(|t| t.name == "Fit calibration coupon") {
+                self.open_template(t);
+            }
+        }
     }
 
     pub(super) fn run_print_check(&mut self) {
@@ -173,6 +317,10 @@ impl App {
             lines.push((false, "Nothing to check: there are no visible solid objects.".into()));
         }
         let all = Self::all_tris(&parts);
+        let lim = self.copilot.settings.limits();
+        let material = crate::printer::material(&self.copilot.settings.material).name;
+        lines.push((true, format!("Printer: {}, {material}", crate::printer::printer_label(&self.copilot.settings.printer))));
+        lines.extend(crate::printer::notes(self.printer(), &self.copilot.settings.material));
         for p in &parts {
             let (_, before, after) = print::repair(&p.tris);
             if before.ok() {
@@ -183,19 +331,19 @@ impl App {
                 lines.push((false, format!("{}: {} open and {} non-manifold edges remain after repair; the slicer may need to fix it", p.name, after.open_edges, after.bad_edges)));
             }
         }
-        let oh = print::overhang_area(&all, OVERHANG_DEG);
+        let oh = print::overhang_area(&all, lim.overhang_deg);
         if oh > 1.0 {
-            lines.push((false, format!("Overhangs: {oh:.0} mm² steeper than 45° need support (Print > Show overhangs; try Auto-orient)")));
+            lines.push((false, format!("Overhangs: {oh:.0} mm² steeper than {:.0}° need support in {material} (Print > Show overhangs; try Auto-orient)", lim.overhang_deg)));
         } else if !parts.is_empty() {
             lines.push((true, "Overhangs: none that need support".into()));
         }
-        let thin_idx = print::thin_walls(&all, MIN_WALL, 2500);
+        let thin_idx = print::thin_walls(&all, lim.min_wall, 2500);
         if thin_idx.is_empty() {
             if !parts.is_empty() {
-                lines.push((true, format!("Walls: none thinner than {MIN_WALL} mm found")));
+                lines.push((true, format!("Walls: none thinner than {} mm found", lim.min_wall)));
             }
         } else {
-            lines.push((false, format!("Thin walls: {} spots under {MIN_WALL} mm (shown in orange); they may not print", thin_idx.len())));
+            lines.push((false, format!("Thin walls: {} spots under {} mm (shown in orange); they may not print", thin_idx.len(), lim.min_wall)));
         }
         match self.printer() {
             Some(pr) => {
