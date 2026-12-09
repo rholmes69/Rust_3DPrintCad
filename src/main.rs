@@ -2,6 +2,7 @@
 
 mod app;
 mod camera;
+mod cc2;
 mod copilot;
 mod csg;
 mod generators;
@@ -17,7 +18,9 @@ mod printer;
 mod render;
 mod routing;
 mod scene;
+mod sdcp;
 mod settings;
+mod slicer;
 mod split;
 mod templates;
 mod voice;
@@ -26,8 +29,11 @@ use eframe::egui;
 
 /// Commands that run without a window and print their result.
 fn run_cli(argv: &[String]) -> Option<Result<String, String>> {
-    if argv.iter().any(|a| a == "--export-plates") {
+    if argv.iter().any(|a| a == "--export-plates" || a == "--slice-plates") {
         return Some(app::export_plates_cli(argv));
+    }
+    if argv.iter().any(|a| a == "--printer-status") {
+        return Some(Ok(sdcp::status_report(true)));
     }
     None
 }

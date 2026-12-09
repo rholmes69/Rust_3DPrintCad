@@ -39,6 +39,10 @@ pub struct Settings {
     pub material: String,
     /// Fits measured with the calibration coupon, by `printer::fit_key`.
     pub fits: std::collections::BTreeMap<String, crate::printer::Fit>,
+    /// Elegoo Slicer / OrcaSlicer and the profiles to slice with.
+    pub slicer: crate::slicer::SlicerSettings,
+    /// The link to the printer on the local network (off by default).
+    pub printer_link: crate::sdcp::LinkSettings,
 }
 
 impl Default for Settings {
@@ -63,6 +67,8 @@ impl Default for Settings {
             voice_speak: true,
             material: crate::printer::DEFAULT_MATERIAL.into(),
             fits: Default::default(),
+            slicer: Default::default(),
+            printer_link: Default::default(),
         }
     }
 }

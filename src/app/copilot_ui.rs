@@ -488,6 +488,14 @@ impl App {
         user.pictures = pictures.len();
         self.copilot.msgs.push(user);
 
+        // questions about the printer are answered from the printer connection
+        if pictures.is_empty() && cp::asks_printer_status(&text) {
+            let mut m = Msg::new(Role::Ai, crate::sdcp::status_report(false));
+            m.meta = "printer connection · no model needed".into();
+            self.copilot.msgs.push(m);
+            return;
+        }
+
         // simple requests: instant, no model
         if pictures.is_empty() {
             if let Some(cmds) = cp::parse_simple(&text) {

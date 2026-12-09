@@ -134,3 +134,21 @@ TinkerRust's shapes. Item 10 there (multi-colour with the CANVAS) is not built i
 > material's strain limit and says how deep it may be). Their hole offset comes from the fit
 > calibration, and the Copilot can add them by name. The existing Hinge generator is the print-in-place
 > hinge; its clearance comes from the sliding fit + 0.2 mm.
+
+## 6. Slice with Elegoo Slicer or OrcaSlicer: done
+> `src/slicer.rs` (from FormForge) and the Plate window (toolbar **Plate**): **Slice plate** / **Slice
+> all** run the slicer's command line in the background, with each profile merged with its parents,
+> and show the slicer's time, grams, metres and cost; **Save G-code...** keeps the file and **Open in
+> slicer** opens the plate in the slicer's window. **Slicer settings** holds the slicer path (found in
+> `Program Files` on every drive when empty), the quality and the filament. `--slice-plates <folder>
+> <design.trd> [--copies N]` does it without a window, and `--slice` slices plate 1 at start. A 20 mm
+> cube sliced with Elegoo Slicer 1.5.2.2 in 23 s (`TR_TEST_SLICER=1`).
+
+## 7. Printer connection and live status: done
+> `src/sdcp.rs` and `src/cc2.rs` (from FormForge) and the **Printer** window (toolbar **Printer**, or
+> `--printer`): off until turned on; **Find printers** or an address; the Centauri Carbon over SDCP
+> and the Centauri Carbon 2 over its local MQTT server (LAN Only mode and the access code from the
+> printer's screen). State, file, progress, layer, time left and temperatures; a status-bar badge;
+> a Windows notification when a print finishes, fails, stops or pauses. The Copilot answers "how's
+> my print?" from it, and the MCP server has `printer_status` (also `--printer-status`). Read-only
+> in this stage. Tested against pretend printers; not yet against the real one from TinkerRust.
