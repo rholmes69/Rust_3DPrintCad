@@ -39,7 +39,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "run_commands",
-            "description": "Edit the design with the TinkerRust command language (the same JSON the built-in Copilot uses). All commands of one call are a single undo step. Examples: {\"action\":\"add\",\"shape\":\"box\",\"name\":\"Plate\",\"size\":[40,40,4],\"position\":[0,0,0]}, {\"action\":\"add\",\"shape\":\"cylinder\",\"name\":\"Hole\",\"hole\":true,\"size\":[10,10,6],\"position\":[0,0,-1]}, {\"action\":\"group\",\"targets\":[\"Plate\",\"Hole\"],\"name\":\"Plate with hole\"}. Shapes: box, cylinder, sphere, cone, pyramid, roof, wedge, half_sphere, torus, tube, polygon, star, text (with \"text\"), and generators gear, bolt, nut, spring, hinge, box_with_lid, honeycomb, rounded_box, countersink (with \"params\"). Other actions: delete, select, move (vector), set_transform, rotate, scale, set_color, set_hole, set_param, rename, duplicate, ungroup, mirror, align, drop, clear_scene, undo, redo. Holes only cut once grouped with the solid. Returns a log line per command plus geometry warnings.",
+            "description": "Edit the design with the TinkerRust command language (the same JSON the built-in Copilot uses). All commands of one call are a single undo step. Examples: {\"action\":\"add\",\"shape\":\"box\",\"name\":\"Plate\",\"size\":[40,40,4],\"position\":[0,0,0]}, {\"action\":\"add\",\"shape\":\"cylinder\",\"name\":\"Hole\",\"hole\":true,\"size\":[10,10,6],\"position\":[0,0,-1]}, {\"action\":\"group\",\"targets\":[\"Plate\",\"Hole\"],\"name\":\"Plate with hole\"}. Shapes: box, cylinder, sphere, cone, pyramid, roof, wedge, half_sphere, torus, tube, polygon, star, text (with \"text\"), and generators gear, bolt, nut, spring, hinge, box_with_lid, honeycomb, rounded_box, countersink, insert_boss, nut_pocket, teardrop_hole, snap_fit (with \"params\"). Other actions: delete, select, move (vector), set_transform, rotate, scale, set_color, set_hole, set_param, rename, duplicate, ungroup, mirror, align, drop, clear_scene, undo, redo. Holes only cut once grouped with the solid. Returns a log line per command plus geometry warnings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"commands": {"type": "array", "items": {"type": "object"}, "description": "Commands, each with an \"action\""}},
@@ -48,7 +48,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "check_scene",
-            "description": "Printability check of the design: surface cracks, overhangs needing support, walls thinner than 1.2 mm, fit on the chosen printer bed, floating or sunken parts.",
+            "description": "Printability check of the design for the chosen printer and material: surface cracks, overhangs needing support, walls too thin for the nozzle, fit on the bed, floating or sunken parts, snap-fit hooks that would crack.",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
@@ -65,6 +65,11 @@ pub fn tools() -> Value {
             "name": "export_stl",
             "description": "Export the printable objects (holes cut, seams repaired) as a binary STL file. Returns the file path and triangle count.",
             "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "description": "Where to write the .stl (default: Documents\\\\TinkerRust\\\\<name>.stl)"}}}
+        },
+        {
+            "name": "printer_status",
+            "description": "The 3D printer's live status (read-only): state, file, progress, layer, time left, nozzle/bed/chamber temperatures. Needs the printer connection turned on in TinkerRust's Printer window.",
+            "inputSchema": {"type": "object", "properties": {}}
         }
     ])
 }
@@ -226,7 +231,7 @@ mod tests {
         assert!(handle_rpc(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}), &call).is_none());
         let list = handle_rpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), &call).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["get_scene", "run_commands", "check_scene", "ask_copilot", "render_image", "export_stl"]);
+        assert_eq!(names, ["get_scene", "run_commands", "check_scene", "ask_copilot", "render_image", "export_stl", "printer_status"]);
         let r = handle_rpc(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_commands","arguments":{"commands":[]}}}), &call).unwrap();
         assert_eq!(r["result"]["content"][1]["type"], "image");
         assert_eq!(r["result"]["isError"], false);

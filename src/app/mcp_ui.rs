@@ -148,6 +148,9 @@ impl App {
                 self.mcp.shot = Some((reply, Instant::now()));
                 self.request_mcp_shot(ctx);
             }
+            "printer_status" => {
+                let _ = reply.send(text(crate::sdcp::status_report(true)));
+            }
             "export_stl" => {
                 self.doc.ensure_meshes();
                 let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "design".into());

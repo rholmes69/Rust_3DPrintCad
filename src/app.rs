@@ -19,6 +19,7 @@ mod multiview_ui;
 mod routing_ui;
 mod plate_ui;
 mod print_ui;
+mod printer_ui;
 mod tools;
 mod voice_ui;
 
@@ -212,6 +213,7 @@ pub struct App {
     sketch: Vec<[f32; 2]>,
     print: print_ui::PrintState,
     plate: plate_ui::PlateState,
+    printer: printer_ui::PrinterState,
     /// Named versions saved inside the design file.
     versions: Vec<io::Version>,
     lib: library_ui::LibState,
@@ -257,6 +259,7 @@ impl App {
             sketch: Vec::new(),
             print: Default::default(),
             plate: Default::default(),
+            printer: Default::default(),
             versions: Vec::new(),
             lib: Default::default(),
             mv: Default::default(),
@@ -276,6 +279,11 @@ impl App {
         // open print windows at start (handy for testing and for desktop shortcuts)
         app.plate.open = std::env::args().any(|a| a == "--plate");
         app.print.fit_open = std::env::args().any(|a| a == "--fit");
+        app.printer.open = std::env::args().any(|a| a == "--printer");
+        app.plate.slice_on_start = std::env::args().any(|a| a == "--slice");
+        if app.plate.slice_on_start {
+            app.plate.open = true;
+        }
         // `tinkerrust design.trd` (also how Explorer's "Open with" passes files)
         let mut skip = false;
         for a in std::env::args().skip(1) {
@@ -1806,6 +1814,12 @@ impl App {
                 if ui.button("Export STL").clicked() {
                     self.export_stl();
                 }
+                if ui.selectable_label(self.plate.open, "Plate").on_hover_text("Lay the parts out on the printer's bed; copies, more plates, 3MF per plate, slicing").clicked() {
+                    self.plate.open = !self.plate.open;
+                }
+                if ui.selectable_label(self.printer.open, "Printer").on_hover_text("The printer's live status on the local network").clicked() {
+                    self.printer.open = !self.printer.open;
+                }
                 ui.separator();
                 if ui
                     .selectable_label(self.mv.open, "Pictures to parts")
@@ -2295,6 +2309,7 @@ impl App {
                     ui.separator();
                     ui.label(format!("{} objects", self.doc.shapes.len()));
                     ui.separator();
+                    self.printer_badge(ui);
                     self.printer_combo(ui);
                     let out = self.out_of_bed();
                     if !out.is_empty() {
@@ -2442,6 +2457,8 @@ impl eframe::App for App {
         self.mcp_poll(ctx);
         self.voice_poll(ctx);
         self.autosave_tick();
+        self.poll_slicer(ctx);
+        self.tick_printer(ctx);
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
 
@@ -2467,6 +2484,7 @@ impl eframe::App for App {
         self.fit_window(ctx);
         self.split_window(ctx);
         self.plate_window(ctx);
+        self.printer_window(ctx);
         self.recovery_window(ctx);
         self.versions_window(ctx);
         self.save_to_library_window(ctx);

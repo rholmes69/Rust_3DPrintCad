@@ -1,11 +1,16 @@
 //! The Plate window: the printer's bed drawn to scale from above, with the visible parts laid flat
 //! and packed onto as many plates as needed. Parts can be copied, dragged and turned, and each
-//! plate exports as its own 3MF with the parts where they are on the bed.
+//! plate exports as its own 3MF with the parts where they are on the bed, opens in Elegoo Slicer,
+//! or slices in the background for the slicer's own print time, filament and cost.
 
 use super::*;
 use crate::print::{self, Part};
-use std::collections::HashMap;
+use crate::slicer::{self, Sliced};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct PlateState {
@@ -18,6 +23,25 @@ pub struct PlateState {
     key: u64,
     pub current: usize,
     selected: Option<usize>,
+    /// Plates sliced since their layout last changed, by plate index.
+    pub sliced: BTreeMap<usize, Sliced>,
+    /// Slice plate 1 as soon as the window opens (`--slice`).
+    pub slice_on_start: bool,
+    slicing: Option<SliceRun>,
+    slice_error: Option<String>,
+    /// The slicer found on this PC (looked for once).
+    slicer_exe: Option<Option<PathBuf>>,
+    /// Quality and filament profiles for the settings pickers: (what they are for, processes, filaments).
+    slicer_lists: Option<(String, Vec<String>, Vec<String>)>,
+}
+
+/// Plates being sliced in the background, one after another.
+struct SliceRun {
+    rx: mpsc::Receiver<(usize, Result<Sliced, String>)>,
+    cancel: Arc<AtomicBool>,
+    plates: Vec<usize>,
+    done: usize,
+    started: Instant,
 }
 
 pub struct Item {
@@ -77,6 +101,7 @@ impl App {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.doc_key().hash(&mut h);
         self.copilot.settings.printer.hash(&mut h);
+        self.copilot.settings.material.hash(&mut h);
         let mut c: Vec<_> = self.plate.copies.iter().collect();
         c.sort();
         format!("{c:?}").hash(&mut h);
@@ -108,7 +133,128 @@ impl App {
     }
 
     /// A plate's layout changed (`None` = all plates): earlier slices no longer match.
-    fn plate_layout_changed(&mut self, _plate: Option<usize>) {}
+    fn plate_layout_changed(&mut self, plate: Option<usize>) {
+        match plate {
+            Some(k) => {
+                self.plate.sliced.remove(&k);
+            }
+            None => self.plate.sliced.clear(),
+        }
+    }
+
+    fn slicer_exe(&mut self) -> Option<PathBuf> {
+        if self.plate.slicer_exe.is_none() {
+            self.plate.slicer_exe = Some(slicer::find(&self.copilot.settings.slicer));
+        }
+        self.plate.slicer_exe.clone().flatten()
+    }
+
+    fn write_plate(&self, k: usize, file: &std::path::Path) -> Result<(), String> {
+        let (bytes, _) = print::three_mf_bytes(&self.plate_parts(k))?;
+        std::fs::write(file, bytes).map_err(|e| format!("could not write {}: {e}", file.display()))
+    }
+
+    /// Slices the given plates one after another on a background thread.
+    fn start_slicing(&mut self, ctx: &egui::Context, plates: Vec<usize>) {
+        let Some(exe) = self.slicer_exe() else {
+            self.plate.slice_error = Some("Elegoo Slicer was not found. Install it, or set its path under Slicer settings.".into());
+            return;
+        };
+        let stem = self.design_stem();
+        let base = std::env::temp_dir().join("TinkerRust").join("slice");
+        let mut jobs = vec![];
+        for &k in &plates {
+            let dir = base.join(format!("plate {}", k + 1));
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                self.plate.slice_error = Some(format!("Could not create {}: {e}", dir.display()));
+                return;
+            }
+            let model = dir.join(format!("{stem} plate {}.3mf", k + 1));
+            if let Err(e) = self.write_plate(k, &model) {
+                self.plate.slice_error = Some(e);
+                return;
+            }
+            let print = slicer::Target::from_settings(&self.copilot.settings);
+            jobs.push((k, slicer::Job { exe: exe.clone(), model, out_dir: dir, print, slicer: self.copilot.settings.slicer.clone() }));
+        }
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (c, stop) = (ctx.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            for (k, job) in jobs {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let r = slicer::slice(&job, &stop);
+                if tx.send((k, r)).is_err() {
+                    break;
+                }
+                c.request_repaint();
+            }
+        });
+        for k in &plates {
+            self.plate.sliced.remove(k);
+        }
+        self.plate.slice_error = None;
+        self.plate.slicing = Some(SliceRun { rx, cancel, plates, done: 0, started: Instant::now() });
+    }
+
+    /// Takes in finished slices.
+    pub(super) fn poll_slicer(&mut self, ctx: &egui::Context) {
+        let Some(run) = &mut self.plate.slicing else { return };
+        let mut finished = false;
+        loop {
+            match run.rx.try_recv() {
+                Ok((k, Ok(r))) => {
+                    run.done += 1;
+                    self.status = format!("Plate {} sliced: {}, {:.1} g of filament.", k + 1, slicer::format_duration(r.stats.seconds), r.stats.grams);
+                    self.plate.sliced.insert(k, r);
+                }
+                Ok((k, Err(e))) => {
+                    run.done += 1;
+                    self.plate.slice_error = Some(format!("Plate {}: {e}", k + 1));
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if finished || run.done >= run.plates.len() {
+            self.plate.slicing = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    fn open_in_slicer(&mut self) {
+        let Some(exe) = self.slicer_exe() else {
+            self.plate.slice_error = Some("Elegoo Slicer was not found. Install it, or set its path under Slicer settings.".into());
+            return;
+        };
+        let k = self.plate.current;
+        let dir = std::env::temp_dir().join("TinkerRust").join("open");
+        let file = dir.join(format!("{} plate {}.3mf", self.design_stem(), k + 1));
+        let r = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| self.write_plate(k, &file));
+        self.status = match r.and_then(|_| slicer::open_in_slicer(&exe, &file)) {
+            Ok(()) => format!("Opened plate {} in {}. Pick the {} printer there if it isn't already.", k + 1, slicer::slicer_name(&exe), crate::printer::printer_label(&self.copilot.settings.printer)),
+            Err(e) => format!("Could not open the slicer: {e}"),
+        };
+    }
+
+    fn save_gcode(&mut self, k: usize) {
+        let Some(r) = self.plate.sliced.get(&k) else { return };
+        let name = format!("{} plate {}.gcode", self.design_stem(), k + 1);
+        let Some(mut p) = rfd::FileDialog::new().add_filter("G-code", &["gcode"]).set_file_name(name).save_file() else { return };
+        if p.extension().is_none() {
+            p.set_extension("gcode");
+        }
+        self.status = match std::fs::copy(&r.gcode, &p) {
+            Ok(_) => format!("Saved {}.", p.display()),
+            Err(e) => format!("Could not save {}: {e}", p.display()),
+        };
+    }
 
     pub(super) fn plate_window(&mut self, ctx: &egui::Context) {
         if !self.plate.open {
@@ -125,6 +271,23 @@ impl App {
         let mut export: Option<bool> = None;
         let mut changed: Option<usize> = None;
         let mut split: Option<u64> = None;
+        if std::mem::take(&mut self.plate.slice_on_start) && !self.plate.plates.is_empty() {
+            self.start_slicing(ctx, vec![0]);
+        }
+        let mut slice: Option<Vec<usize>> = None;
+        let mut open_slicer = false;
+        let mut save_gcode: Option<usize> = None;
+        let mut slicer_changed = false;
+        let exe = self.slicer_exe();
+        let target = slicer::Target::from_settings(&self.copilot.settings);
+        // the pickers' lists, for the chosen printer and nozzle
+        let list_key = format!("{exe:?}/{}/{}", target.printer, target.nozzle);
+        if self.plate.slicer_lists.as_ref().is_none_or(|l| l.0 != list_key) {
+            let lists = exe.as_ref().zip(slicer::vendor_folder(&target.printer)).and_then(|(e, (v, _))| slicer::Profiles::open(e, v).ok()).map(|p| (slicer::processes(&p, &target), slicer::filaments(&p, &target))).unwrap_or_default();
+            self.plate.slicer_lists = Some((list_key, lists.0, lists.1));
+        }
+        let material = crate::printer::material(&self.copilot.settings.material).name;
+        let slicer_set = &mut self.copilot.settings.slicer;
         let red = Color32::from_rgb(210, 40, 30);
         egui::Window::new("Plate layout").open(&mut open).default_width(560.0).default_pos([ctx.screen_rect().center().x - 280.0, 90.0]).show(ctx, |ui| {
             let st = &mut self.plate;
@@ -157,6 +320,42 @@ impl App {
                     export = Some(true);
                 }
             });
+            ui.horizontal(|ui| {
+                if let Some(run) = &st.slicing {
+                    ui.spinner();
+                    let k = run.plates.get(run.done).copied().unwrap_or(0);
+                    ui.label(format!("Slicing plate {} ({} of {})... {:.0} s", k + 1, run.done + 1, run.plates.len(), run.started.elapsed().as_secs_f32()));
+                    if ui.button("Cancel").clicked() {
+                        run.cancel.store(true, Ordering::Relaxed);
+                    }
+                } else {
+                    let tip = match &exe {
+                        Some(e) => format!("Slice with {} in the background for the exact print time, filament and cost", slicer::slicer_name(e)),
+                        None => "Elegoo Slicer was not found: set its path under Slicer settings".into(),
+                    };
+                    if ui.add_enabled(n > 0 && exe.is_some(), egui::Button::new("Slice plate")).on_hover_text(tip).clicked() {
+                        slice = Some(vec![st.current]);
+                    }
+                    if ui.add_enabled(n > 1 && exe.is_some(), egui::Button::new("Slice all")).clicked() {
+                        slice = Some((0..n).collect());
+                    }
+                    if ui.add_enabled(n > 0 && exe.is_some(), egui::Button::new("Open in slicer")).on_hover_text("Open this plate in the slicer's window, parts where they are").clicked() {
+                        open_slicer = true;
+                    }
+                }
+            });
+            if let Some(r) = st.sliced.get(&st.current) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("Plate {}: {}, {:.1} g of {material} ({:.2} m), cost {:.2}, {} layers", st.current + 1, slicer::format_duration(r.stats.seconds), r.stats.grams, r.stats.filament_mm / 1000.0, r.stats.cost, r.stats.layers)).strong())
+                        .on_hover_text(format!("{} in {:.0} s with {} / {} / {}. The cost uses the filament profile's price per kg.", r.slicer, r.took, r.profiles.machine, r.profiles.process, r.profiles.filament));
+                    if ui.button("Save G-code...").clicked() {
+                        save_gcode = Some(st.current);
+                    }
+                });
+            }
+            if let Some(e) = &st.slice_error {
+                ui.colored_label(red, e);
+            }
             // the bed, front edge at the bottom
             let side = ui.available_width().clamp(300.0, 620.0);
             let (resp, painter) = ui.allocate_painter(vec2(side, side), Sense::click_and_drag());
@@ -247,8 +446,54 @@ impl App {
                     }
                 });
             });
+            egui::CollapsingHeader::new("Slicer settings").default_open(false).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Slicer");
+                    let hint = exe.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "elegoo-slicer.exe".into());
+                    slicer_changed |= ui.add(egui::TextEdit::singleline(&mut slicer_set.path).desired_width(260.0).hint_text(hint)).on_hover_text("Leave empty to find Elegoo Slicer or OrcaSlicer in Program Files").lost_focus();
+                    if ui.button("Browse...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Slicer", &["exe"]).pick_file() {
+                            slicer_set.path = p.display().to_string();
+                            slicer_changed = true;
+                        }
+                    }
+                });
+                let lists = st.slicer_lists.clone().unwrap_or_default();
+                if lists.1.is_empty() {
+                    ui.label(egui::RichText::new(format!("No slicer profiles for the {printer}. Choose an Elegoo Centauri printer under Print > Printer.")).weak());
+                } else {
+                    for (label, value, options) in [("Quality", &mut slicer_set.process, &lists.1), ("Filament", &mut slicer_set.filament, &lists.2)] {
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            let shown = if value.is_empty() || !options.contains(value) { "Automatic".to_string() } else { value.clone() };
+                            egui::ComboBox::from_id_salt(label).selected_text(shown).width(260.0).show_ui(ui, |ui| {
+                                slicer_changed |= ui.selectable_value(value, String::new(), "Automatic").changed();
+                                for o in options {
+                                    slicer_changed |= ui.selectable_value(value, o.clone(), o).changed();
+                                }
+                            });
+                        });
+                    }
+                    ui.label(egui::RichText::new("Automatic: 0.20 mm Standard, and the Elegoo filament for the material chosen under Print > Material.").weak());
+                }
+            });
             ui.label(egui::RichText::new("Drag parts to move them; Auto-arrange or a design change lays them out again.").weak());
         });
+        if slicer_changed {
+            self.plate.slicer_exe = None;
+            self.plate.slicer_lists = None;
+            self.copilot.settings.save();
+            self.status = "Slicer settings saved.".into();
+        }
+        if let Some(plates) = slice {
+            self.start_slicing(ctx, plates);
+        }
+        if open_slicer {
+            self.open_in_slicer();
+        }
+        if let Some(k) = save_gcode {
+            self.save_gcode(k);
+        }
         if !open {
             self.plate.open = false;
         }
@@ -310,9 +555,11 @@ impl App {
 }
 
 /// `--export-plates <folder> <design.trd> [--copies N]`: lays the design out on plates for the
-/// chosen printer and writes one 3MF per plate, without a window.
+/// chosen printer and writes one 3MF per plate, without a window. `--slice-plates` does the same
+/// and slices each plate with Elegoo Slicer, printing the time, filament and cost.
 pub fn export_plates_cli(args: &[String]) -> Result<String, String> {
-    let i = args.iter().position(|a| a == "--export-plates").ok_or("no --export-plates")?;
+    let i = args.iter().position(|a| a == "--export-plates" || a == "--slice-plates").ok_or("no --export-plates")?;
+    let slice = args[i] == "--slice-plates";
     let dir = PathBuf::from(args.get(i + 1).ok_or("--export-plates needs a folder and a design")?);
     let file = PathBuf::from(args.get(i + 2).ok_or("--export-plates needs a design after the folder")?);
     let n: u32 = args.iter().position(|a| a == "--copies").and_then(|k| args.get(k + 1)).and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -333,6 +580,20 @@ pub fn export_plates_cli(args: &[String]) -> Result<String, String> {
         let path = dir.join(format!("{stem} plate {}.3mf", k + 1));
         print::write_3mf(&path, p)?;
         out.push_str(&format!("  {} ({} parts)\n", path.display(), p.len()));
+        for problem in print::plate_problems(p, bed) {
+            out.push_str(&format!("  warning: {problem}\n"));
+        }
+        if slice {
+            let exe = slicer::find(&set.slicer).ok_or("Elegoo Slicer is not installed (or set its path in the Plate window's Slicer settings)")?;
+            let job = slicer::Job { exe, model: path.clone(), out_dir: dir.join(format!("plate {}", k + 1)), print: slicer::Target::from_settings(&set), slicer: set.slicer.clone() };
+            let r = slicer::slice(&job, &AtomicBool::new(false))?;
+            out.push_str(&format!(
+                "  sliced with {} in {:.0} s ({} / {} / {}): {}, {:.1} g of filament ({:.2} m), cost {:.2}, {} layers\n  wrote {}\n",
+                r.slicer, r.took, r.profiles.machine, r.profiles.process, r.profiles.filament,
+                slicer::format_duration(r.stats.seconds), r.stats.grams, r.stats.filament_mm / 1000.0, r.stats.cost, r.stats.layers,
+                r.gcode.display()
+            ));
+        }
     }
     for (_, n) in too_big {
         out.push_str(&format!("  {n} is too big for the bed and was left out\n"));

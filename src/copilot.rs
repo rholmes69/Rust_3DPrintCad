@@ -1248,6 +1248,30 @@ pub fn apply(doc: &mut Document, sel: &mut Vec<u64>, last: &mut Vec<u64>, c: &Co
     Ok(r)
 }
 
+/// Is this a question about the 3D printer's live status ("how's my print going?")? Those are
+/// answered from the printer connection, without a model.
+pub fn asks_printer_status(text: &str) -> bool {
+    let t = text.trim().trim_end_matches(['?', '.', '!']).to_ascii_lowercase().replace('\u{2019}', "'");
+    const PHRASES: [&str; 12] = [
+        "printer status",
+        "print status",
+        "print progress",
+        "how is my print",
+        "how's my print",
+        "hows my print",
+        "how is the print",
+        "how's the print",
+        "is my print done",
+        "is the print done",
+        "is my print finished",
+        "is the print finished",
+    ];
+    if PHRASES.iter().any(|p| t.contains(p)) {
+        return true;
+    }
+    t.contains("printer") && ["doing", "status", "progress", "time left", "temperature", "how long"].iter().any(|w| t.contains(w))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1457,5 +1481,15 @@ mod tests {
         assert!(parse_color("light blue").is_some());
         assert_eq!(parse_color("dark_green"), parse_color("dark green"));
         assert!(parse_color("plaid").is_none());
+    }
+
+    #[test]
+    fn printer_questions_are_not_design_commands() {
+        for q in ["How's my print going?", "printer status", "what is the printer doing", "Is the print done yet?", "how long left on the printer"] {
+            assert!(asks_printer_status(q), "{q}");
+        }
+        for q in ["make a print-in-place hinge", "add a box for the printer", "check the print", "print check"] {
+            assert!(!asks_printer_status(q), "{q}");
+        }
     }
 }
