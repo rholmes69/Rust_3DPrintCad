@@ -124,6 +124,7 @@ impl App {
         let mut rearrange = false;
         let mut export: Option<bool> = None;
         let mut changed: Option<usize> = None;
+        let mut split: Option<u64> = None;
         let red = Color32::from_rgb(210, 40, 30);
         egui::Window::new("Plate layout").open(&mut open).default_width(560.0).default_pos([ctx.screen_rect().center().x - 280.0, 90.0]).show(ctx, |ui| {
             let st = &mut self.plate;
@@ -227,8 +228,13 @@ impl App {
                     ui.colored_label(red, p);
                 }
             }
-            for (_, name) in &st.too_big {
-                ui.colored_label(Color32::from_rgb(200, 120, 0), format!("{name} is too big for the {:.0} x {:.0} x {:.0} mm build volume and was left off.", bed[0], bed[1], bed[2]));
+            for (id, name) in &st.too_big {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(Color32::from_rgb(200, 120, 0), format!("{name} is too big for the {:.0} x {:.0} x {:.0} mm build volume and was left off.", bed[0], bed[1], bed[2]));
+                    if ui.button("Split to fit").on_hover_text("Cut it evenly across its longest side into pieces that fit, joined with 4 mm dowel pins (Split... in the Inspector picks another joint)").clicked() {
+                        split = Some(*id);
+                    }
+                });
             }
             ui.separator();
             egui::CollapsingHeader::new("Copies").default_open(false).show(ui, |ui| {
@@ -249,6 +255,9 @@ impl App {
         if let Some(k) = changed {
             self.plate_layout_changed(Some(k));
         }
+        if let Some(id) = split {
+            self.split_to_fit(id);
+        }
         if rearrange {
             self.arrange_plates();
             self.status = format!("Arranged {} parts on {} plate(s).", self.plate.plates.iter().map(Vec::len).sum::<usize>(), self.plate.plates.len());
@@ -256,6 +265,22 @@ impl App {
         if let Some(all) = export {
             self.export_plates(all);
         }
+    }
+
+    /// Cuts a part that is too big for the bed into even pieces across its longest side.
+    fn split_to_fit(&mut self, id: u64) {
+        let Some(s) = self.doc.find(id) else { return };
+        let tris = Self::shape_world_tris(s);
+        let (k, cuts) = crate::split::suggest(&tris, self.bed(), print::PLATE_MARGIN);
+        if cuts.is_empty() {
+            self.status = "It fits once it is turned: Auto-arrange tries every way round.".into();
+            return;
+        }
+        let joint = crate::split::Joint::Dowels;
+        self.status = match self.split_part(id, k, &cuts, joint, joint.default_size()) {
+            Ok(m) => format!("{m}. If a piece is still too big, split it again across another side."),
+            Err(e) => format!("Split to fit: {e}"),
+        };
     }
 
     fn export_plates(&mut self, all: bool) {

@@ -129,6 +129,7 @@ pub fn apply_fit(gen: crate::generators::GenKind, params: &mut [f32], fit: Fit) 
         // a hinge pin turns inside its knuckle: a sliding fit plus room for the layers' sag
         GenKind::Hinge => key("clearance").map(|i| (i, fit.slide + 0.2)).into_iter().collect(),
         GenKind::Nut | GenKind::LidBox => key("clearance").map(|i| (i, fit.slide)).into_iter().collect(),
+        GenKind::InsertBoss | GenKind::NutPocket | GenKind::TeardropHole => key("hole_offset").map(|i| (i, fit.hole_offset)).into_iter().collect(),
         _ => vec![],
     };
     let mut changed = false;
@@ -143,6 +144,42 @@ pub fn apply_fit(gen: crate::generators::GenKind, params: &mut [f32], fit: Fit) 
         }
     }
     changed
+}
+
+/// Metric screw sizes for the print-ready parts and bolted joints.
+#[derive(Clone, Copy, Debug)]
+pub struct Metric {
+    pub d: f32,
+    /// Hex nut (ISO 4032): across flats and height.
+    pub nut_s: f32,
+    pub nut_m: f32,
+    /// Flat washer (ISO 7089): outside diameter and thickness.
+    pub washer_d: f32,
+    pub washer_h: f32,
+    /// Clearance hole for the screw.
+    pub clearance: f32,
+    /// Hole for a brass heat-set insert in a 3D print, and the insert length.
+    pub insert_d: f32,
+    pub insert_l: f32,
+}
+
+const fn mt(d: f32, nut_s: f32, nut_m: f32, washer_d: f32, washer_h: f32, clearance: f32, insert_d: f32, insert_l: f32) -> Metric {
+    Metric { d, nut_s, nut_m, washer_d, washer_h, clearance, insert_d, insert_l }
+}
+
+pub const METRIC: [Metric; 7] = [
+    mt(2.0, 4.0, 1.6, 5.0, 0.3, 2.2, 3.2, 3.0),
+    mt(2.5, 5.0, 2.0, 6.0, 0.5, 2.7, 3.6, 4.0),
+    mt(3.0, 5.5, 2.4, 7.0, 0.5, 3.2, 4.0, 5.7),
+    mt(4.0, 7.0, 3.2, 9.0, 0.8, 4.3, 5.6, 8.1),
+    mt(5.0, 8.0, 4.7, 10.0, 1.0, 5.3, 6.4, 9.5),
+    mt(6.0, 10.0, 5.2, 12.0, 1.6, 6.4, 8.0, 12.7),
+    mt(8.0, 13.0, 6.8, 16.0, 1.6, 8.4, 9.6, 12.7),
+];
+
+/// The metric screw of diameter `d` (M3 = 3.0).
+pub fn metric(d: f32) -> Option<Metric> {
+    METRIC.iter().copied().find(|m| (m.d - d).abs() < 0.01)
 }
 
 /// The printer's name, or "No printer".

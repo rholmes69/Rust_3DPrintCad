@@ -22,6 +22,10 @@ pub enum GenKind {
     Honeycomb,
     RoundedBox,
     Countersink,
+    InsertBoss,
+    NutPocket,
+    TeardropHole,
+    SnapFit,
 }
 
 pub struct ParamDef {
@@ -93,6 +97,27 @@ const ROUNDED: &[ParamDef] = &[
     pd("radius", "Edge radius", 4.0, 0.0, 100.0, false),
     pd("smooth", "Smoothness", 6.0, 1.0, 16.0, true),
 ];
+const INSERT_BOSS: &[ParamDef] = &[
+    pd("screw", "Screw size (M)", 3.0, 2.0, 8.0, false),
+    pd("height", "Boss height", 8.0, 3.0, 60.0, false),
+    pd("hole_offset", "Hole offset (fit)", 0.0, -0.5, 1.0, false),
+];
+const NUT_POCKET: &[ParamDef] = &[
+    pd("screw", "Screw size (M)", 3.0, 2.0, 8.0, false),
+    pd("depth", "Total depth", 10.0, 2.0, 100.0, false),
+    pd("hole_offset", "Hole offset (fit)", 0.0, -0.5, 1.0, false),
+];
+const TEARDROP: &[ParamDef] = &[
+    pd("diameter", "Hole diameter", 3.2, 1.0, 50.0, false),
+    pd("length", "Length", 20.0, 1.0, 300.0, false),
+    pd("hole_offset", "Hole offset (fit)", 0.0, -0.5, 1.0, false),
+];
+const SNAP_FIT: &[ParamDef] = &[
+    pd("thickness", "Arm thickness", 1.6, 0.6, 6.0, false),
+    pd("length", "Arm length", 15.0, 5.0, 80.0, false),
+    pd("width", "Arm width", 6.0, 2.0, 40.0, false),
+    pd("hook", "Hook depth", 1.4, 0.3, 5.0, false),
+];
 const COUNTERSINK: &[ParamDef] = &[
     pd("diameter", "Screw diameter", 3.5, 1.0, 20.0, false),
     pd("depth", "Hole depth", 10.0, 1.0, 100.0, false),
@@ -100,7 +125,7 @@ const COUNTERSINK: &[ParamDef] = &[
 ];
 
 impl GenKind {
-    pub const ALL: [GenKind; 9] = [
+    pub const ALL: [GenKind; 13] = [
         GenKind::Gear,
         GenKind::Bolt,
         GenKind::Nut,
@@ -110,6 +135,10 @@ impl GenKind {
         GenKind::Honeycomb,
         GenKind::RoundedBox,
         GenKind::Countersink,
+        GenKind::InsertBoss,
+        GenKind::NutPocket,
+        GenKind::TeardropHole,
+        GenKind::SnapFit,
     ];
 
     pub fn label(self) -> &'static str {
@@ -123,6 +152,10 @@ impl GenKind {
             GenKind::Honeycomb => "Honeycomb",
             GenKind::RoundedBox => "Rounded Box",
             GenKind::Countersink => "Countersink",
+            GenKind::InsertBoss => "Insert Boss",
+            GenKind::NutPocket => "Nut Pocket",
+            GenKind::TeardropHole => "Teardrop Hole",
+            GenKind::SnapFit => "Snap-fit Arm",
         }
     }
 
@@ -138,6 +171,10 @@ impl GenKind {
             GenKind::Honeycomb => "honeycomb",
             GenKind::RoundedBox => "rounded_box",
             GenKind::Countersink => "countersink",
+            GenKind::InsertBoss => "insert_boss",
+            GenKind::NutPocket => "nut_pocket",
+            GenKind::TeardropHole => "teardrop_hole",
+            GenKind::SnapFit => "snap_fit",
         }
     }
 
@@ -152,6 +189,10 @@ impl GenKind {
             GenKind::Honeycomb => "Plate with a hexagonal hole pattern",
             GenKind::RoundedBox => "Box with all edges rounded",
             GenKind::Countersink => "Countersunk screw hole (a hole shape)",
+            GenKind::InsertBoss => "Round boss with a hole for a brass heat-set insert, pressed in from the top",
+            GenKind::NutPocket => "Hex nut pocket with two bridging layers and the screw hole above it, so it prints without support on a bottom face (a hole shape)",
+            GenKind::TeardropHole => "Horizontal hole along Y with a 45-degree pointed top that prints without support (a hole shape)",
+            GenKind::SnapFit => "Cantilever snap-fit arm lying flat, hook at the tip; the Print check tests the hook against the material's strain limit",
         }
     }
 
@@ -168,6 +209,10 @@ impl GenKind {
             "honeycomb" | "hex_grid" | "honeycomb_panel" => GenKind::Honeycomb,
             "rounded_box" | "rounded_cube" | "roundbox" | "round_box" => GenKind::RoundedBox,
             "countersink" | "countersunk_hole" | "countersunk" | "countersink_hole" => GenKind::Countersink,
+            "insert_boss" | "heat_set_insert" | "insert" | "boss" | "heatset_insert" => GenKind::InsertBoss,
+            "nut_pocket" | "nut_trap" | "captive_nut" | "nut_hole" => GenKind::NutPocket,
+            "teardrop_hole" | "teardrop" | "horizontal_hole" => GenKind::TeardropHole,
+            "snap_fit" | "snap_fit_arm" | "snap" | "clip" | "latch" | "cantilever" => GenKind::SnapFit,
             _ => return None,
         })
     }
@@ -183,6 +228,10 @@ impl GenKind {
             GenKind::Honeycomb => HONEYCOMB,
             GenKind::RoundedBox => ROUNDED,
             GenKind::Countersink => COUNTERSINK,
+            GenKind::InsertBoss => INSERT_BOSS,
+            GenKind::NutPocket => NUT_POCKET,
+            GenKind::TeardropHole => TEARDROP,
+            GenKind::SnapFit => SNAP_FIT,
         }
     }
 
@@ -191,7 +240,7 @@ impl GenKind {
     }
 
     pub fn is_hole(self) -> bool {
-        self == GenKind::Countersink
+        matches!(self, GenKind::Countersink | GenKind::NutPocket | GenKind::TeardropHole)
     }
 
     pub fn color(self) -> [f32; 3] {
@@ -203,7 +252,9 @@ impl GenKind {
             GenKind::LidBox => [0.30, 0.70, 0.35],
             GenKind::Honeycomb => [0.95, 0.78, 0.15],
             GenKind::RoundedBox => [0.55, 0.35, 0.80],
-            GenKind::Countersink => [0.6, 0.6, 0.6],
+            GenKind::Countersink | GenKind::NutPocket | GenKind::TeardropHole => [0.6, 0.6, 0.6],
+            GenKind::InsertBoss => [0.80, 0.62, 0.25],
+            GenKind::SnapFit => [0.20, 0.70, 0.55],
         }
     }
 
@@ -573,6 +624,103 @@ fn countersink(dia: f32, depth: f32, head: f32) -> Vec<Tri> {
     )
 }
 
+// ------------------------------------------------------------------ print-ready parts
+
+fn metric(m: f32) -> Result<crate::printer::Metric, String> {
+    crate::printer::metric(m).ok_or_else(|| format!("no M{m} screw: use {}", crate::printer::METRIC.iter().map(|m| format!("M{}", m.d)).collect::<Vec<_>>().join(", ")))
+}
+
+/// A boss for a heat-set insert: walls 40% of the insert's diameter (at least 1.6 mm), the hole
+/// 0.5 mm deeper than the insert so the melted plastic has somewhere to go.
+fn insert_boss(m: f32, h: f32, extra: f32) -> Result<Vec<Tri>, String> {
+    let s = metric(m)?;
+    let wall = (s.insert_d * 0.4).max(1.6);
+    let (ro, ri) = (s.insert_d / 2.0 + wall, (s.insert_d + extra) / 2.0);
+    let depth = (s.insert_l + 0.5).min(h - 0.8);
+    if depth < s.insert_l * 0.8 {
+        return Err(format!("the boss must be at least {:.1} mm tall for an M{} insert", s.insert_l * 0.8 + 0.8, s.d));
+    }
+    Ok(revolve(&[(0.0, 0.0), (ro, 0.0), (ro, h), (ri, h), (ri, h - depth), (0.0, h - depth)], 48))
+}
+
+/// A hole shape: the nut's hex pocket at the bottom (z = 0 up), then a slot and a square one
+/// layer each, which bridge over the pocket without support, then the screw hole up to `depth`.
+fn nut_pocket(m: f32, depth: f32, extra: f32) -> Result<Vec<Tri>, String> {
+    let s = metric(m)?;
+    let across = s.nut_s + 0.3 + extra;
+    let pocket = s.nut_m + 0.3;
+    let d = s.clearance + extra;
+    let layer = 0.2;
+    let r = across / 3f32.sqrt();
+    let hex2: Ring = (0..6).map(|i| polar(r, i as f32 * TAU / 6.0)).collect();
+    let mut parts = vec![
+        extrude(&[hex2], pocket)?,
+        cuboid(Vec3::new(-r, -d / 2.0, pocket - 0.01), Vec3::new(r, d / 2.0, pocket + layer)),
+        cuboid(Vec3::new(-d / 2.0, -d / 2.0, pocket + layer - 0.01), Vec3::new(d / 2.0, d / 2.0, pocket + 2.0 * layer)),
+    ];
+    if depth > pocket + 2.0 * layer + 0.1 {
+        let mut c = extrude(&[circle(d / 2.0, 32)], depth - pocket - 2.0 * layer + 0.01)?;
+        for t in &mut c {
+            for v in &mut t.v {
+                v.pos.z += pocket + 2.0 * layer - 0.01;
+            }
+        }
+        parts.push(c);
+    }
+    Ok(orient(csg_union(parts)))
+}
+
+/// A circle of radius `r` with a 45-degree point on top (+v), so a horizontal hole prints
+/// without support.
+pub fn teardrop(r: f32) -> Ring {
+    let n = ((r * 8.0).ceil() as usize).clamp(24, 64);
+    // from 135 degrees round the bottom to 45 degrees, then the point
+    let mut v: Ring = (0..=n).map(|i| polar(r, (135.0 + 270.0 * i as f32 / n as f32).to_radians())).collect();
+    v.push([0.0, r * std::f32::consts::SQRT_2]);
+    v
+}
+
+/// A hole shape along Y with its point up (+Z).
+fn teardrop_hole(d: f32, len: f32, extra: f32) -> Result<Vec<Tri>, String> {
+    let t = extrude(&[teardrop((d + extra) / 2.0)], len)?;
+    // ring (x, y) -> (x, z), extruded along +Y: a mirror, so the faces are turned back by `orient`
+    let mut b = B::default();
+    for tri in &t {
+        let p = tri.v.map(|v| Vec3::new(v.pos.x, v.pos.z, v.pos.y));
+        b.tri(p[0], p[2], p[1]);
+    }
+    Ok(orient(b.tris))
+}
+
+/// The strain in a snap-fit arm of length `l` and thickness `t` bent by the hook `y` (fraction).
+pub fn snap_strain(l: f32, t: f32, y: f32) -> f32 {
+    if l <= 0.0 {
+        return f32::INFINITY;
+    }
+    y * t / (0.67 * l * l)
+}
+
+/// The deepest hook an arm can have at a strain the material takes again and again.
+pub fn snap_undercut(l: f32, t: f32, strain: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    0.67 * strain * l * l / t
+}
+
+/// A cantilever arm lying flat along X (the root at x = 0 reaches 0.5 mm back into the part),
+/// with the hook sticking out in +Y at the tip: a lead-in ramp, a flat and the catch face.
+fn snap_fit(t: f32, l: f32, w: f32, y: f32) -> Result<Vec<Tri>, String> {
+    let ramp = (2.0 * y).max(1.0);
+    let flat = 1.0;
+    if l < ramp + flat + 2.0 {
+        return Err(format!("the arm must be longer than {:.1} mm for this hook", ramp + flat + 2.0));
+    }
+    let h = t / 2.0;
+    let ring: Ring = vec![[-0.5, -h], [l, -h], [l, h], [l - ramp, h + y], [l - ramp - flat, h + y], [l - ramp - flat, h], [-0.5, h]];
+    extrude(&[ring], w)
+}
+
 /// Radius of an ISO-style 60° thread at height z and angle th (flat crests).
 fn thread_r(r_major: f32, pitch: f32, z: f32, th: f32) -> f32 {
     let depth = 0.6134 * pitch;
@@ -736,6 +884,10 @@ pub fn generate(k: GenKind, p: &[f32]) -> Result<Vec<Tri>, String> {
         GenKind::Honeycomb => honeycomb(g(0), g(1), g(2), g(3), g(4))?,
         GenKind::RoundedBox => rounded_box(g(0), g(1), g(2), g(3), g(4)),
         GenKind::Countersink => countersink(g(0), g(1), g(2)),
+        GenKind::InsertBoss => insert_boss(g(0), g(1), g(2))?,
+        GenKind::NutPocket => nut_pocket(g(0), g(1), g(2))?,
+        GenKind::TeardropHole => teardrop_hole(g(0), g(1), g(2))?,
+        GenKind::SnapFit => snap_fit(g(0), g(1), g(2), g(3))?,
     };
     if tris.is_empty() {
         return Err("these settings produce no geometry".into());
@@ -801,7 +953,7 @@ mod tests {
 
     #[test]
     fn direct_meshes_are_watertight() {
-        for k in [GenKind::Gear, GenKind::Bolt, GenKind::Nut, GenKind::Spring, GenKind::Honeycomb, GenKind::RoundedBox, GenKind::Countersink] {
+        for k in [GenKind::Gear, GenKind::Bolt, GenKind::Nut, GenKind::Spring, GenKind::Honeycomb, GenKind::RoundedBox, GenKind::Countersink, GenKind::InsertBoss, GenKind::SnapFit, GenKind::TeardropHole] {
             let t = generate(k, &k.defaults()).unwrap();
             assert!(watertight(&t), "{k:?} has open or flipped edges");
         }
@@ -822,6 +974,29 @@ mod tests {
         // hinge lies flat: total width = two leaves
         let (_, e) = gen_mesh(GenKind::Hinge, &GenKind::Hinge.defaults()).unwrap();
         assert!((e.x - 40.0).abs() < 0.01 && (e.y - 30.0).abs() < 0.01, "{e}");
+    }
+
+    #[test]
+    fn print_ready_parts_have_their_sizes() {
+        // M3 insert boss: 4.0 mm insert, walls 1.6 mm = 7.2 mm across
+        let (_, e) = gen_mesh(GenKind::InsertBoss, &[3.0, 8.0, 0.0]).unwrap();
+        assert!((e.x - 7.2).abs() < 0.05 && (e.z - 8.0).abs() < 1e-3, "{e}");
+        let solid = volume(&generate(GenKind::InsertBoss, &[3.0, 8.0, 0.0]).unwrap());
+        let wider = volume(&generate(GenKind::InsertBoss, &[3.0, 8.0, 0.3]).unwrap());
+        assert!(wider < solid, "a hole offset widens the insert hole");
+        // nut pocket: a hex 5.5 + 0.3 mm across flats, 10 mm deep in all
+        let (_, e) = gen_mesh(GenKind::NutPocket, &[3.0, 10.0, 0.0]).unwrap();
+        assert!((e.z - 10.0).abs() < 0.02, "{e}");
+        assert!((e.y - 5.8).abs() < 0.05 || (e.x - 5.8).abs() < 0.05, "{e}");
+        assert!(GenKind::NutPocket.is_hole() && GenKind::TeardropHole.is_hole() && !GenKind::SnapFit.is_hole());
+        // teardrop: along Y, its point sqrt(2) r above the centre
+        let (_, e) = gen_mesh(GenKind::TeardropHole, &[4.0, 20.0, 0.0]).unwrap();
+        assert!((e.y - 20.0).abs() < 1e-3 && (e.z - (2.0 + 2.0 * 2f32.sqrt())).abs() < 0.02, "{e}");
+        // snap arm: 15 long + 0.5 root, the hook adds 1.4 to the 1.6 thickness
+        let (_, e) = gen_mesh(GenKind::SnapFit, &[1.6, 15.0, 6.0, 1.4]).unwrap();
+        assert!((e.x - 15.5).abs() < 1e-3 && (e.y - 3.0).abs() < 1e-3 && (e.z - 6.0).abs() < 1e-3, "{e}");
+        assert!(snap_strain(15.0, 1.6, 1.4) < 0.015 && snap_strain(10.0, 2.0, 1.4) > 0.015);
+        assert!((snap_strain(15.0, 1.6, snap_undercut(15.0, 1.6, 0.03)) - 0.03).abs() < 1e-6);
     }
 
     #[test]

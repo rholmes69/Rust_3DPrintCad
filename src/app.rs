@@ -178,7 +178,7 @@ enum Action {
     Delete,
     Distribute(usize),
     AutoOrient,
-    Split(f32),
+    Split,
 }
 
 pub struct App {
@@ -1844,7 +1844,7 @@ impl App {
             Action::Delete => self.delete_selected(),
             Action::Distribute(axis) => self.distribute(axis),
             Action::AutoOrient => self.auto_orient_selected(),
-            Action::Split(z) => self.split_selected(z),
+            Action::Split => self.open_split(),
         }
     }
 
@@ -2149,18 +2149,13 @@ impl App {
                 changed |= ui.checkbox(&mut s.hidden, "Hidden").changed();
             });
             if !s.hole {
-                let (mn, mx) = s.world_bbox();
-                if self.print.split_z <= mn.z || self.print.split_z >= mx.z {
-                    self.print.split_z = ((mn.z + mx.z) * 0.5 * 10.0).round() / 10.0;
-                }
                 ui.horizontal(|ui| {
                     if ui.button("Auto-orient").on_hover_text("Turn it so it needs the least support").clicked() {
                         action = Some(Action::AutoOrient);
                     }
-                    if ui.button("Split at Z").on_hover_text("Cut into two halves that print flat").clicked() {
-                        action = Some(Action::Split(self.print.split_z));
+                    if ui.button("Split...").on_hover_text("Cut it into two pieces that join with dowel pins, a dovetail or bolts").clicked() {
+                        action = Some(Action::Split);
                     }
-                    ui.add(egui::DragValue::new(&mut self.print.split_z).speed(0.25).range(mn.z..=mx.z).suffix(" mm").max_decimals(1));
                 });
             }
             ui.add_space(6.0);
@@ -2470,6 +2465,7 @@ impl eframe::App for App {
         self.inspector(ctx);
         self.print_check_window(ctx);
         self.fit_window(ctx);
+        self.split_window(ctx);
         self.plate_window(ctx);
         self.recovery_window(ctx);
         self.versions_window(ctx);
