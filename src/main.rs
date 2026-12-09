@@ -18,6 +18,7 @@ mod render;
 mod routing;
 mod scene;
 mod settings;
+mod split;
 mod templates;
 mod voice;
 

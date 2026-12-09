@@ -118,3 +118,19 @@ TinkerRust's shapes. Item 10 there (multi-colour with the CANVAS) is not built i
 > dragging, 90° turns, off-bed and overlap warnings, and one 3MF per plate in bed coordinates.
 > `tinkerrust --export-plates <folder> <design.trd> [--copies N]` does it without a window.
 > Also fixed: the 3MF ZIP directory had 4 stray bytes per file, so strict readers rejected it.
+
+## 4. Split oversize parts with joints: done
+> **Split...** in the Inspector (`src/split.rs`) cuts a part across X, Y or Z into numbered pieces
+> ("Arm 1", "Arm 2") joined by **dowel pins** (holes at the pin's size plus the measured hole offset,
+> as far apart as the section allows), a **dovetail** (gap from the sliding fit), **bolted ears** or
+> nothing (glue); the status bar lists the pins, screws and nuts to buy. A part too big for the bed
+> gets **Split to fit** in the Plate window: even cuts across its longest side with dowels. Not built:
+> a parts list (TinkerRust has no BOM) and splitting from the Copilot.
+
+## 5. Print-ready robot features: done
+> New generators: **Insert Boss** (heat-set insert hole, 0.5 mm deeper than the insert), **Nut Pocket**
+> (a hole shape: hex pocket, two bridging layers, then the screw hole), **Teardrop Hole** (a horizontal
+> hole shape with a 45° point) and **Snap-fit Arm** (the printability check tests the hook against the
+> material's strain limit and says how deep it may be). Their hole offset comes from the fit
+> calibration, and the Copilot can add them by name. The existing Hinge generator is the print-in-place
+> hinge; its clearance comes from the sliding fit + 0.2 mm.

@@ -14,10 +14,22 @@ pub struct PrintState {
     /// Result of the last "Check printability" run (valid while the design is unchanged).
     pub check: Option<CheckResult>,
     pub check_open: bool,
-    pub split_z: f32,
+    pub split: SplitState,
     pub fit_open: bool,
     /// Hole numbers picked on the printed coupon: screw, press fit, sliding fit.
     fit_holes: [usize; 3],
+}
+
+/// The Split window: which part, where to cut and how the pieces join.
+#[derive(Default)]
+pub struct SplitState {
+    pub open: bool,
+    pub target: Option<u64>,
+    pub axis: usize,
+    pub at: f32,
+    pub joint: crate::split::Joint,
+    pub size: f32,
+    pub error: Option<String>,
 }
 
 pub struct CheckResult {
@@ -364,6 +376,20 @@ impl App {
         if !floating.is_empty() {
             lines.push((false, format!("Not touching the bed (press D to drop, or group them): {}", floating.join(", "))));
         }
+        // snap-fit arms: the hook bends the arm; too deep a hook cracks it
+        let strain_max = crate::printer::material(&self.copilot.settings.material).snap_strain;
+        for s in &self.doc.shapes {
+            if let ShapeKind::Gen { gen: crate::generators::GenKind::SnapFit, params } = &s.kind {
+                let g = |i: usize| params.get(i).copied().unwrap_or(0.0);
+                let (t, l, y) = (g(0), g(1), g(3));
+                let e = crate::generators::snap_strain(l, t, y);
+                if e > strain_max {
+                    lines.push((false, format!("{}: the hook bends the arm {:.1}%, more than {material} takes again and again ({:.1}%); make the hook at most {:.2} mm, or the arm longer or thinner", s.name, e * 100.0, strain_max * 100.0, crate::generators::snap_undercut(l, t, strain_max))));
+                } else {
+                    lines.push((true, format!("{}: the hook bends the arm {:.1}% ({material} takes {:.1}%)", s.name, e * 100.0, strain_max * 100.0)));
+                }
+            }
+        }
         let bad = lines.iter().filter(|l| !l.0).count();
         self.status = if bad == 0 { "Printability check: all good".into() } else { format!("Printability check: {bad} issue(s)") };
         self.print.check = Some(CheckResult { key: self.doc_key(), lines, thin: marker_mesh(&all, &thin_idx) });
@@ -397,7 +423,7 @@ impl App {
         }
     }
 
-    fn shape_world_tris(s: &Shape) -> Vec<T3> {
+    pub(super) fn shape_world_tris(s: &Shape) -> Vec<T3> {
         let m = s.matrix();
         let flip = m.determinant() < 0.0;
         s.mesh()
@@ -433,65 +459,151 @@ impl App {
         self.status = format!("Auto-oriented {n} object(s) for the least support");
     }
 
-    /// Cut the selected object at world height `z` into two printable halves; the top half is
-    /// flipped onto its cut face next to the bottom half.
-    pub(super) fn split_selected(&mut self, z: f32) {
+    pub(super) fn open_split(&mut self) {
         let [id] = self.sel[..] else {
             self.status = "Select one object to split".into();
             return;
         };
-        self.doc.ensure_meshes();
         let Some(s) = self.doc.find(id) else { return };
         let (mn, mx) = s.world_bbox();
-        if z <= mn.z + 0.05 || z >= mx.z - 0.05 {
-            self.status = format!("Split height must be between {:.1} and {:.1} mm", mn.z, mx.z);
+        let st = &mut self.print.split;
+        if st.target != Some(id) {
+            let size = mx - mn;
+            st.axis = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 };
+            st.at = ((mn[st.axis] + mx[st.axis]) * 0.5 * 10.0).round() / 10.0;
+            st.target = Some(id);
+        }
+        if st.size <= 0.0 {
+            st.size = st.joint.default_size();
+        }
+        st.error = None;
+        st.open = true;
+    }
+
+    pub(super) fn split_window(&mut self, ctx: &egui::Context) {
+        if !self.print.split.open {
             return;
         }
-        let tris: Vec<Tri> = Self::shape_world_tris(s)
-            .into_iter()
-            .map(|t| {
-                let n = print::normal(&t);
-                Tri { v: t.map(|p| Vertex { pos: p, normal: n }), color: [1.0; 3] }
-            })
-            .collect();
-        let pad = Vec3::splat(5.0);
-        let below = crate::csg::from_tris(&cube_tris(mn - pad, Vec3::new(mx.x + 5.0, mx.y + 5.0, z)));
-        let (name, color) = (s.name.clone(), s.color);
-        let (lo, hi) = crate::csg::run_big_stack(move || {
-            let a = crate::csg::from_tris(&tris);
-            let lo = crate::csg::to_tris(&crate::csg::intersect(a.clone(), below.clone()));
-            let hi = crate::csg::to_tris(&crate::csg::subtract(a, below));
-            (lo, hi)
+        let Some(s) = self.print.split.target.and_then(|id| self.doc.find(id)) else {
+            self.print.split.open = false;
+            return;
+        };
+        let name = s.name.clone();
+        let (mn, mx) = s.world_bbox();
+        let mut open = true;
+        let mut go = false;
+        let st = &mut self.print.split;
+        egui::Window::new("Split").open(&mut open).default_width(320.0).show(ctx, |ui| {
+            ui.label(egui::RichText::new(format!("Split {name}")).strong());
+            ui.horizontal(|ui| {
+                ui.label("Cut across");
+                for (k, a) in ["X", "Y", "Z"].iter().enumerate() {
+                    if ui.selectable_label(st.axis == k, *a).clicked() && st.axis != k {
+                        st.axis = k;
+                        st.at = ((mn[k] + mx[k]) * 0.5 * 10.0).round() / 10.0;
+                    }
+                }
+                ui.label("at");
+                let k = st.axis;
+                ui.add(egui::DragValue::new(&mut st.at).speed(0.25).range(mn[k]..=mx[k]).suffix(" mm").max_decimals(1));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Joint");
+                egui::ComboBox::from_id_salt("joint").selected_text(st.joint.label()).show_ui(ui, |ui| {
+                    for j in crate::split::Joint::ALL {
+                        if ui.selectable_value(&mut st.joint, j, j.label()).changed() {
+                            st.size = j.default_size();
+                        }
+                    }
+                });
+                if let Some(l) = st.joint.size_label() {
+                    ui.label(l);
+                    ui.add(egui::DragValue::new(&mut st.size).speed(0.1).range(1.0..=12.0).max_decimals(1));
+                }
+            });
+            ui.label(egui::RichText::new(match st.joint {
+                crate::split::Joint::Dowels => "Holes for steel dowel pins in both cut faces, at the pin's true size plus the measured hole offset.",
+                crate::split::Joint::Dovetail => "A tenon on piece 1 that slides into a slot in piece 2, with the measured sliding fit.",
+                crate::split::Joint::Bolts => "An ear on each side of each piece, bolted together with screws and nuts.",
+                crate::split::Joint::Plain => "Flat faces, to glue.",
+            }).weak());
+            if let Some(e) = &st.error {
+                ui.colored_label(Color32::from_rgb(210, 40, 30), e);
+            }
+            go = ui.button("Split").clicked();
         });
-        if lo.is_empty() || hi.is_empty() {
-            self.status = "Nothing to split at that height".into();
-            return;
-        }
-        let to3 = |t: &Vec<Tri>| t.iter().map(|t| t.v.map(|v| v.pos)).collect::<Vec<T3>>();
-        let lo3 = to3(&lo);
-        // flip the top half upside down so its flat cut face sits on the bed, beside the bottom half
-        let flip = Quat::from_rotation_x(std::f32::consts::PI);
-        let mut hi3: Vec<T3> = to3(&hi).into_iter().map(|t| t.map(|p| flip * p)).collect();
-        let (hmn, hmx) = hi3.iter().flatten().fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)), |a, p| (a.0.min(*p), a.1.max(*p)));
-        let shift = Vec3::new(mx.x + 5.0 - hmn.x, (mn.y + mx.y) * 0.5 - (hmn.y + hmx.y) * 0.5, -hmn.z);
-        for t in &mut hi3 {
-            for p in t.iter_mut() {
-                *p += shift;
+        self.print.split.open = open;
+        if go {
+            let (id, k, at, j, size) = (self.print.split.target.unwrap_or(0), self.print.split.axis, self.print.split.at, self.print.split.joint, self.print.split.size);
+            match self.split_part(id, k, &[at], j, size) {
+                Ok(msg) => {
+                    self.status = msg;
+                    self.print.split.open = false;
+                    self.print.split.target = None;
+                }
+                Err(e) => self.print.split.error = Some(e),
             }
         }
+    }
+
+    /// Cuts a top-level part across axis `k` at each of `cuts` (ascending) with the joint, and
+    /// puts the pieces in its place, numbered, a little apart.
+    pub(super) fn split_part(&mut self, id: u64, k: usize, cuts: &[f32], joint: crate::split::Joint, size: f32) -> Result<String, String> {
+        self.doc.ensure_meshes();
+        let s = self.doc.find(id).ok_or("the part is gone")?;
+        let (name, color) = (s.name.clone(), s.color);
+        let fit = self.copilot.settings.fit();
+        let mut rest = Self::shape_world_tris(s);
+        let mut pieces = vec![];
+        let mut hardware = vec![];
+        for &at in cuts {
+            let p = crate::split::split(&rest, k, at, joint, size, fit)?;
+            pieces.push(p.a);
+            rest = p.b;
+            hardware.extend(p.hardware);
+        }
+        pieces.push(rest);
         self.checkpoint();
+        let at = self.doc.shapes.iter().position(|x| x.id == id).unwrap_or(self.doc.shapes.len());
         self.doc.shapes.retain(|x| x.id != id);
-        let mut new_sel = Vec::new();
-        for (suffix, t) in [("bottom", lo3), ("top", hi3)] {
-            if let Some(nid) = self.doc.add_imported(&format!("{name} ({suffix})"), &t) {
+        let base = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ').to_string();
+        let base = if base.is_empty() { name.clone() } else { base };
+        let mut new_sel = vec![];
+        for (n, mut t) in pieces.into_iter().enumerate() {
+            // a little apart along the cut axis, so the pieces show as separate
+            let mut shift = Vec3::ZERO;
+            shift[k] = 5.0 * n as f32;
+            for tri in &mut t {
+                for p in tri.iter_mut() {
+                    *p += shift;
+                }
+            }
+            if let Some(nid) = self.doc.add_imported(&format!("{base} {}", n + 1), &t) {
                 if let Some(ns) = self.doc.find_mut(nid) {
                     ns.color = color;
+                }
+                // keep the pieces where the part was in the object list
+                if let Some(i) = self.doc.shapes.iter().position(|x| x.id == nid) {
+                    let sh = self.doc.shapes.remove(i);
+                    self.doc.shapes.insert((at + n).min(self.doc.shapes.len()), sh);
                 }
                 new_sel.push(nid);
             }
         }
         self.sel = new_sel;
-        self.status = format!("Split {name} at z = {z:.1} mm; the top half is flipped next to it, ready to print");
+        self.dirty = true;
+        let mut msg = format!("Split {name} into {} pieces ({})", cuts.len() + 1, joint.label().to_lowercase());
+        if !hardware.is_empty() {
+            let mut counts: Vec<(String, usize)> = vec![];
+            for h in hardware {
+                match counts.iter_mut().find(|c| c.0 == h) {
+                    Some(c) => c.1 += 1,
+                    None => counts.push((h, 1)),
+                }
+            }
+            msg.push_str(&format!(". You need: {}", counts.iter().map(|(h, n)| format!("{n} x {h}")).collect::<Vec<_>>().join(", ")));
+        }
+        Ok(msg)
     }
 
     /// STL triangles with CSG seams welded and T-junction cracks closed.
@@ -523,20 +635,4 @@ impl App {
             Err(e) => self.status = format!("3MF export failed: {e}"),
         }
     }
-}
-
-fn cube_tris(mn: Vec3, mx: Vec3) -> Vec<Tri> {
-    let p = |i: usize| Vec3::new(
-        if i & 1 == 0 { mn.x } else { mx.x },
-        if i & 2 == 0 { mn.y } else { mx.y },
-        if i & 4 == 0 { mn.z } else { mx.z },
-    );
-    let mut out = Vec::new();
-    for (a, b, c, d) in [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)] {
-        for t in [[p(a), p(b), p(c)], [p(a), p(c), p(d)]] {
-            let n = print::normal(&t);
-            out.push(Tri { v: t.map(|q| Vertex { pos: q, normal: n }), color: [1.0; 3] });
-        }
-    }
-    out
 }

@@ -184,6 +184,21 @@ mod tests {
         crate::io::save(&dir.join("templates.trd"), &all).unwrap();
     }
 
+    /// `TR_TEMPLATE_OUT=<dir> cargo test dump_print_ready -- --ignored` writes the print-ready
+    /// parts and a 300 mm bar (too long for a 256 mm bed) as print_ready.trd.
+    #[test]
+    #[ignore]
+    fn dump_print_ready() {
+        let dir = std::path::PathBuf::from(std::env::var("TR_TEMPLATE_OUT").expect("TR_TEMPLATE_OUT"));
+        let mut d = Document::default();
+        for (i, g) in [GenKind::InsertBoss, GenKind::NutPocket, GenKind::TeardropHole, GenKind::SnapFit].into_iter().enumerate() {
+            gen(&mut d, g, &g.defaults(), g.label(), [-45.0 + 30.0 * i as f32, -30.0, 0.0], 0.0);
+        }
+        prim(&mut d, PrimKind::Box, false, "Arm link", [300.0, 20.0, 12.0], [0.0, 20.0, 0.0], [0.0; 3], [0.2, 0.5, 0.9]);
+        d.ensure_meshes();
+        crate::io::save(&dir.join("print_ready.trd"), &d).unwrap();
+    }
+
     #[test]
     fn templates_build_printable_parts() {
         for t in TEMPLATES {
