@@ -5,12 +5,18 @@
 //! Not published by Elegoo; this follows the community notes (elegoo-homeassistant's
 //! `docs/CC2_PROTOCOL.md`, koen01/carbon_copy and printer-protocol-orchard). TinkerRust only
 //! registers, sends the `{"type":"PING"}` heartbeat and asks for two reads: method 1001
-//! (attributes) and 1002 (status). Nothing is started, paused, stopped, heated or moved.
+//! (attributes) and 1002 (status). Print commands ([`Control`]: start, pause, resume, stop and
+//! turning the camera on) are sent only when the user clicks for them in the Printer window, never
+//! from the Copilot or MCP. Files go up over HTTP (`PUT :80/upload`), and the camera is an MJPEG
+//! stream on port 8080. Nothing is ever heated, moved or deleted.
 
 use crate::sdcp::{Found, Kind, Rng, Status};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const DISCOVERY_PORT: u16 = 52700;
@@ -388,7 +394,79 @@ impl Drop for Mqtt {
 pub enum Update {
     Status(Status),
     Attributes { name: String, firmware: String },
+    /// The printer's answer to a [`Control`]: what it was and its error code (0 = done).
+    Reply { what: &'static str, code: i64 },
     Nothing,
+}
+
+/// A command that changes what the printer does. Sent only on the user's click.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Control {
+    /// Print a file already on the printer's own storage.
+    Start { file: String, level_bed: bool, timelapse: bool },
+    Pause,
+    Resume,
+    Stop,
+    /// Turn the chamber camera's stream on (`int` = send 1 instead of true, for firmware that wants it).
+    Camera { int: bool },
+}
+
+impl Control {
+    pub fn method(&self) -> u32 {
+        match self {
+            Control::Start { .. } => 1020,
+            Control::Pause => 1021,
+            Control::Stop => 1022,
+            Control::Resume => 1023,
+            Control::Camera { .. } => 1042,
+        }
+    }
+
+    pub fn what(&self) -> &'static str {
+        match self {
+            Control::Start { .. } => "start",
+            Control::Pause => "pause",
+            Control::Stop => "stop",
+            Control::Resume => "resume",
+            Control::Camera { .. } => "camera",
+        }
+    }
+
+    pub fn params(&self) -> Value {
+        match self {
+            Control::Start { file, level_bed, timelapse } => json!({
+                "storage_media": "local",
+                "filename": file,
+                "config": {"delay_video": timelapse, "printer_check": level_bed, "print_layout": "A", "bedlevel_force": false, "slot_map": []}
+            }),
+            Control::Camera { int: false } => json!({"enable": true}),
+            Control::Camera { int: true } => json!({"enable": 1}),
+            _ => json!({}),
+        }
+    }
+}
+
+/// A [`Control`] in the request envelope.
+pub fn control_request(c: &Control, id: u64) -> String {
+    json!({"id": id, "method": c.method(), "params": c.params()}).to_string()
+}
+
+/// What the printer's answer to a command means, for the window.
+pub fn reply_text(what: &str, code: i64) -> String {
+    let done = match what {
+        "start" => "The print started",
+        "pause" => "The print is pausing",
+        "resume" => "The print is resuming",
+        "stop" => "The print is stopping",
+        _ => "The camera is on",
+    };
+    match code {
+        0 => format!("{done}."),
+        1009 => format!("The printer is busy, so it did not {what}."),
+        1021 if what == "start" => "The printer could not find the uploaded file.".into(),
+        1003 => format!("The printer did not accept the {what} command (error 1003)."),
+        c => format!("The printer answered the {what} command with error {c}."),
+    }
 }
 
 /// A request in the Carbon 2 envelope. Only the two reads are ever sent.
@@ -404,6 +482,8 @@ pub struct Session {
     client_id: String,
     state: Value,
     next_id: u64,
+    /// Commands sent and not answered yet, by request id.
+    pending: HashMap<u64, Control>,
     last_ping: Instant,
     last_poll: Option<Instant>,
     pub last_heard: Instant,
@@ -421,7 +501,7 @@ impl Session {
         m.subscribe(1, &topics)?;
         m.publish(&format!("elegoo/{sn}/api_register"), &json!({"client_id": client_id, "request_id": request_id}).to_string())?;
         m.set_read_timeout(Duration::from_millis(300));
-        let mut s = Session { m, sn: sn.to_string(), client_id, state: Value::Object(Map::new()), next_id: 0, last_ping: Instant::now(), last_poll: None, last_heard: Instant::now() };
+        let mut s = Session { m, sn: sn.to_string(), client_id, state: Value::Object(Map::new()), next_id: 0, pending: HashMap::new(), last_ping: Instant::now(), last_poll: None, last_heard: Instant::now() };
         // wait briefly for the answer; some firmware never sends one, so go on after 3 s
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(3) {
@@ -445,6 +525,15 @@ impl Session {
         self.next_id += 1;
         let topic = format!("elegoo/{}/{}/api_request", self.sn, self.client_id);
         self.m.publish(&topic, &request(method, self.next_id))
+    }
+
+    /// Sends a command the user asked for. Its answer comes back as [`Update::Reply`].
+    pub fn control(&mut self, c: Control) -> Result<(), String> {
+        self.next_id += 1;
+        let topic = format!("elegoo/{}/{}/api_request", self.sn, self.client_id);
+        self.m.publish(&topic, &control_request(&c, self.next_id))?;
+        self.pending.insert(self.next_id, c);
+        Ok(())
     }
 
     /// Sends the heartbeat and the status poll when they are due.
@@ -476,6 +565,16 @@ impl Session {
         let Ok(v) = serde_json::from_slice::<Value>(payload) else { return Update::Nothing };
         let method = v.get("method").and_then(Value::as_u64).unwrap_or(0);
         let body = v.get("result").or_else(|| v.get("params")).unwrap_or(&v);
+        if topic.ends_with("/api_response") {
+            if let Some(c) = v.get("id").and_then(Value::as_u64).and_then(|id| self.pending.remove(&id)) {
+                let code = body.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+                // some firmware wants 1 rather than true to turn the camera on
+                if code != 0 && c == (Control::Camera { int: false }) && self.control(Control::Camera { int: true }).is_ok() {
+                    return Update::Nothing;
+                }
+                return Update::Reply { what: c.what(), code };
+            }
+        }
         if topic.ends_with("/api_response") && method == METHOD_ATTRIBUTES as u64 {
             let (name, firmware) = parse_attributes(body);
             return Update::Attributes { name, firmware };
@@ -502,10 +601,166 @@ pub fn query_once(host: &str, sn: &str, access_code: &str, timeout: Duration) ->
         match s.poll()? {
             Update::Status(st) => return Ok((st, name)),
             Update::Attributes { name: n, .. } => name = n,
-            Update::Nothing => {}
+            Update::Reply { .. } | Update::Nothing => {}
         }
     }
     Err(format!("no status from the printer at {host}"))
+}
+
+// ------------------------------------------------------------ upload (HTTP PUT, 1 MB pieces)
+
+/// MD5 of `data` as lowercase hex (the upload's `X-File-MD5`).
+pub fn md5_hex(data: &[u8]) -> String {
+    const S: [u32; 64] = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+    let k: Vec<u32> = (0..64).map(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32).collect();
+    let mut h: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend(bits.to_le_bytes());
+    for block in msg.chunks(64) {
+        let m: Vec<u32> = block.chunks(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+        let [mut a, mut b, mut c, mut d] = h;
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(k[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        h = [h[0].wrapping_add(a), h[1].wrapping_add(b), h[2].wrapping_add(c), h[3].wrapping_add(d)];
+    }
+    h.iter().flat_map(|x| x.to_le_bytes()).map(|b| format!("{b:02x}")).collect()
+}
+
+pub const UPLOAD_PORT: u16 = 80;
+const CHUNK: usize = 1024 * 1024;
+
+/// A file name the printer will take: the stem's letters, digits, `-` and `_` (others become `_`).
+pub fn printer_file_name(stem: &str) -> String {
+    let s: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    format!("{}.gcode", s.trim_matches('_').chars().take(80).collect::<String>())
+}
+
+/// Sends a G-code file to the printer's own storage in 1 MB pieces over one connection, with the
+/// whole file's MD5 on every piece. `progress` gets (bytes sent, total). A piece the printer
+/// refuses is not sent again (that can corrupt the file); the upload stops with the reason.
+pub fn upload(host: &str, port: u16, access_code: &str, file: &Path, name: &str, progress: &dyn Fn(u64, u64), cancel: &AtomicBool) -> Result<(), String> {
+    let data = std::fs::read(file).map_err(|e| format!("could not read {}: {e}", file.display()))?;
+    if data.is_empty() {
+        return Err("the G-code file is empty".into());
+    }
+    let md5 = md5_hex(&data);
+    let total = data.len();
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(10))).timeout_per_read(Some(Duration::from_secs(60))).http_status_as_error(false).build().into();
+    let url = format!("http://{}:{port}/upload", host.trim());
+    let token = if access_code.trim().is_empty() { "123456" } else { access_code.trim() };
+    let mut at = 0usize;
+    progress(0, total as u64);
+    while at < total {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("the upload was cancelled".into());
+        }
+        let end = (at + CHUNK).min(total);
+        let mut resp = agent
+            .put(&url)
+            .header("Content-Type", "application/octet-stream")
+            .header("Accept", "application/json")
+            .header("Content-Range", format!("bytes {at}-{}/{total}", end - 1))
+            .header("X-File-Name", name)
+            .header("X-File-MD5", &md5)
+            .header("X-Token", token)
+            .send(&data[at..end])
+            .map_err(|e| format!("lost the connection to the printer during the upload: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        let code = serde_json::from_str::<Value>(&body).ok().and_then(|v| v.get("error_code").and_then(Value::as_i64));
+        match (status, code) {
+            (200..=299, Some(0)) => {}
+            (429, _) => return Err("the printer said it is busy (HTTP 429); wait a moment and try again".into()),
+            (401, _) | (_, Some(1000)) => return Err("the printer did not accept the access code for the upload".into()),
+            (_, Some(9004)) => return Err("the file arrived damaged (MD5 check failed); try again".into()),
+            (_, Some(9000)) => return Err("the printer lost its place in the file (offset mismatch); try again".into()),
+            (_, Some(c)) => return Err(format!("the printer refused the upload (error {c})")),
+            (s, None) => return Err(format!("unexpected answer from the printer (HTTP {s})")),
+        }
+        at = end;
+        progress(at as u64, total as u64);
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ camera (MJPEG on port 8080)
+
+pub const CAMERA_PORT: u16 = 8080;
+
+/// The next whole JPEG in `buf` (from its start marker to its end marker), and where it ends.
+pub fn next_jpeg(buf: &[u8]) -> Option<(usize, usize)> {
+    let start = buf.windows(2).position(|w| w == [0xFF, 0xD8])?;
+    let end = buf[start + 2..].windows(2).position(|w| w == [0xFF, 0xD9])? + start + 4;
+    Some((start, end))
+}
+
+/// Reads the camera's MJPEG stream and hands each JPEG to `frame` until it returns false or
+/// `stop` is set.
+pub fn camera_stream(host: &str, port: u16, stop: &AtomicBool, frame: &mut dyn FnMut(Vec<u8>) -> bool) -> Result<(), String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(5))).timeout_per_read(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
+    let resp = agent.get(&format!("http://{}:{port}/?action=stream", host.trim())).call().map_err(|e| format!("could not reach the camera: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("the camera answered HTTP {}", resp.status().as_u16()));
+    }
+    let mut r = resp.into_body().into_reader();
+    let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut chunk = vec![0u8; 64 * 1024];
+    while !stop.load(Ordering::Relaxed) {
+        let n = r.read(&mut chunk).map_err(|e| format!("the camera stream stopped: {e}"))?;
+        if n == 0 {
+            return Err("the camera closed the stream".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        while let Some((a, b)) = next_jpeg(&buf) {
+            let jpeg = buf[a..b].to_vec();
+            buf.drain(..b);
+            if !frame(jpeg) {
+                return Ok(());
+            }
+        }
+        if buf.len() > 8 << 20 {
+            buf.clear();
+        }
+    }
+    Ok(())
+}
+
+/// What the vision model is asked about a camera picture.
+pub const CHECK_PROMPT: &str = "This photo is from the camera inside a 3D printer while it prints. Look for a failing print: spaghetti (loose tangled strands of filament), the part come loose or knocked over, a large blob around the nozzle, or printing into the air. Answer only with JSON: {\"looks_ok\": true or false, \"problem\": \"what is wrong, or empty\"}. If the picture is too dark or unclear to judge, answer looks_ok true and say so in problem.";
+
+/// (looks fine, the model's note) from its answer; unclear answers count as fine.
+pub fn parse_check(text: &str) -> (bool, String) {
+    let t = text.trim();
+    if let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) {
+        if let Ok(v) = serde_json::from_str::<Value>(&t[a..=b]) {
+            let ok = match v.get("looks_ok") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => !s.eq_ignore_ascii_case("false"),
+                _ => true,
+            };
+            let note = v.get("problem").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            return (ok, note);
+        }
+    }
+    let l = t.to_lowercase();
+    let bad = ["spaghetti", "detached", "knocked over", "came loose", "come loose", "failed", "failing"].iter().any(|w| l.contains(w)) && !l.contains("no sign");
+    (!bad, t.chars().take(200).collect())
 }
 
 #[cfg(test)]
@@ -658,7 +913,7 @@ mod tests {
         m.subscribe(1, &topics).unwrap();
         m.publish("elegoo/SN1/api_register", r#"{"client_id":"0cliabcdef","request_id":"req1"}"#).unwrap();
         m.set_read_timeout(Duration::from_millis(300));
-        let mut s = Session { m, sn: "SN1".into(), client_id: "0cliabcdef".into(), state: json!({}), next_id: 0, last_ping: Instant::now(), last_poll: None, last_heard: Instant::now() };
+        let mut s = Session { m, sn: "SN1".into(), client_id: "0cliabcdef".into(), state: json!({}), next_id: 0, pending: HashMap::new(), last_ping: Instant::now(), last_poll: None, last_heard: Instant::now() };
         s.ask(METHOD_ATTRIBUTES).unwrap();
         s.tick().unwrap();
         let (mut name, mut layer) = (String::new(), 0);
@@ -667,7 +922,7 @@ mod tests {
             match s.poll() {
                 Ok(Update::Attributes { name: n, .. }) => name = n,
                 Ok(Update::Status(st)) => layer = st.layer,
-                Ok(Update::Nothing) => {}
+                Ok(Update::Reply { .. }) | Ok(Update::Nothing) => {}
                 Err(_) => break,
             }
         }
@@ -687,5 +942,154 @@ mod tests {
         let e = Mqtt::connect(host, port.parse().unwrap(), "0cliabcdef", "999999", Duration::from_secs(3)).err().unwrap();
         assert!(e.contains("access code"), "{e}");
         assert!(h.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn md5_matches_known_values() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"The quick brown fox jumps over the lazy dog"), "9e107d9d372bb6826bd81d3542a419d6");
+        let long: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(md5_hex(&long).len(), 32);
+        assert_eq!(printer_file_name("arm v2 plate 1"), "arm_v2_plate_1.gcode");
+    }
+
+    #[test]
+    fn commands_are_what_the_notes_say() {
+        let v: Value = serde_json::from_str(&control_request(&Control::Start { file: "a.gcode".into(), level_bed: true, timelapse: false }, 5)).unwrap();
+        assert_eq!(v["method"], 1020);
+        assert_eq!(v["params"]["storage_media"], "local");
+        assert_eq!(v["params"]["filename"], "a.gcode");
+        assert_eq!(v["params"]["config"]["printer_check"], true);
+        assert_eq!(v["params"]["config"]["delay_video"], false);
+        assert_eq!(v["params"]["config"]["slot_map"], json!([]));
+        for (c, m) in [(Control::Pause, 1021), (Control::Stop, 1022), (Control::Resume, 1023)] {
+            let v: Value = serde_json::from_str(&control_request(&c, 1)).unwrap();
+            assert_eq!((v["method"].as_u64().unwrap(), v["params"].clone()), (m, json!({})));
+        }
+        assert_eq!(Control::Camera { int: true }.params(), json!({"enable": 1}));
+        assert_eq!(reply_text("start", 0), "The print started.");
+        assert!(reply_text("pause", 1009).contains("busy"));
+    }
+
+    #[test]
+    fn finds_jpegs_in_a_stream() {
+        let mut s = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n".to_vec();
+        s.extend([0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9]);
+        s.extend(b"\r\n--frame\r\n");
+        let (a, b) = next_jpeg(&s).unwrap();
+        assert_eq!(&s[a..b], &[0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9]);
+        assert!(next_jpeg(&[0xFF, 0xD8, 1, 2]).is_none());
+    }
+
+    #[test]
+    fn reads_the_vision_verdict() {
+        assert_eq!(parse_check(r#"Sure. {"looks_ok": false, "problem": "spaghetti on the left"}"#), (false, "spaghetti on the left".into()));
+        assert_eq!(parse_check(r#"{"looks_ok": true, "problem": ""}"#), (true, String::new()));
+        assert!(!parse_check("The print has failed: the part is detached from the bed.").0);
+        assert!(parse_check("Everything looks normal.").0);
+    }
+
+    /// A pretend printer's upload endpoint: answers each piece, returns (headers, bytes) per piece.
+    fn fake_upload(answer: &'static str) -> (u16, std::thread::JoinHandle<Vec<(String, usize)>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let mut got = vec![];
+            let (mut s, _) = l.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            loop {
+                let mut head = vec![];
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match s.read(&mut b) {
+                        Ok(1) => head.push(b[0]),
+                        _ => return got,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let len: usize = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap_or(0);
+                let mut body = vec![0u8; len];
+                s.read_exact(&mut body).unwrap();
+                got.push((head.to_lowercase(), len));
+                let r = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}", answer.len());
+                s.write_all(r.as_bytes()).unwrap();
+            }
+        });
+        (port, h)
+    }
+
+    #[test]
+    fn uploads_in_pieces_with_the_md5() {
+        let dir = std::env::temp_dir().join(format!("ff_upload_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.gcode");
+        let data: Vec<u8> = (0..(CHUNK * 2 + 10)).map(|i| (i % 97) as u8).collect();
+        std::fs::write(&file, &data).unwrap();
+        let (port, h) = fake_upload(r#"{"error_code":0}"#);
+        let seen = std::sync::Mutex::new(vec![]);
+        upload("127.0.0.1", port, "code1", &file, "a.gcode", &|a, t| seen.lock().unwrap().push((a, t)), &AtomicBool::new(false)).unwrap();
+        let got = h.join().unwrap();
+        assert_eq!(got.len(), 3);
+        let md5 = md5_hex(&data);
+        let total = data.len();
+        assert!(got[0].0.starts_with("put /upload "));
+        assert!(got[0].0.contains(&format!("content-range: bytes 0-{}/{total}", CHUNK - 1)), "{}", got[0].0);
+        assert!(got[2].0.contains(&format!("content-range: bytes {}-{}/{total}", CHUNK * 2, total - 1)));
+        assert!(got.iter().all(|(h, _)| h.contains(&format!("x-file-md5: {md5}")) && h.contains("x-token: code1") && h.contains("x-file-name: a.gcode")));
+        assert_eq!(got.iter().map(|g| g.1).sum::<usize>(), total);
+        assert_eq!(seen.lock().unwrap().last(), Some(&(total as u64, total as u64)));
+        // a refused piece stops the upload with the reason
+        let (port, h) = fake_upload(r#"{"error_code":9004}"#);
+        let e = upload("127.0.0.1", port, "code1", &file, "a.gcode", &|_, _| {}, &AtomicBool::new(false)).unwrap_err();
+        assert!(e.contains("MD5"), "{e}");
+        assert_eq!(h.join().unwrap().len(), 1, "not sent again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Against a pretend Carbon 2 on this PC (the scratch `fake_cc2b.py`): TR_TEST_CC2=127.0.0.1
+    /// with access code 123456. Uploads, starts, pauses, resumes and stops, and reads the camera.
+    /// Never point it at a real printer: it starts a print.
+    #[test]
+    #[ignore]
+    fn live_pretend_carbon2() {
+        let Ok(host) = std::env::var("TR_TEST_CC2") else { return };
+        assert!(host == "127.0.0.1" || host == "localhost", "only against the pretend printer");
+        let dir = std::env::temp_dir().join("ff_cc2_live");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.gcode");
+        let data: Vec<u8> = (0..2_500_000u32).map(|i| b"G1 X1 Y1
+"[(i % 9) as usize]).collect();
+        std::fs::write(&file, &data).unwrap();
+        let pieces = std::sync::Mutex::new(0);
+        upload(&host, UPLOAD_PORT, "123456", &file, "ff_live.gcode", &|_, _| *pieces.lock().unwrap() += 1, &AtomicBool::new(false)).unwrap();
+        assert_eq!(*pieces.lock().unwrap(), 4, "progress at 0 and after each of 3 pieces");
+        let mut s = Session::open(&host, "FAKE00CC2", "123456").unwrap();
+        let mut replies = vec![];
+        let mut state = 0;
+        for c in [Control::Start { file: "ff_live.gcode".into(), level_bed: false, timelapse: false }, Control::Pause, Control::Resume, Control::Stop, Control::Camera { int: false }] {
+            s.control(c).unwrap();
+            let start = Instant::now();
+            loop {
+                assert!(start.elapsed() < Duration::from_secs(5), "no answer");
+                match s.poll().unwrap() {
+                    Update::Reply { what, code } => {
+                        replies.push((what, code));
+                        break;
+                    }
+                    Update::Status(st) => state = st.code,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(replies, vec![("start", 0), ("pause", 0), ("resume", 0), ("stop", 0), ("camera", 0)]);
+        let _ = state;
+        let mut frames = 0;
+        camera_stream(&host, CAMERA_PORT, &AtomicBool::new(false), &mut |j| {
+            assert!(image::load_from_memory(&j).is_ok());
+            frames += 1;
+            frames < 3
+        })
+        .unwrap();
+        assert_eq!(frames, 3);
     }
 }

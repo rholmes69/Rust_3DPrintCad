@@ -43,6 +43,24 @@ pub struct Settings {
     pub slicer: crate::slicer::SlicerSettings,
     /// The link to the printer on the local network (off by default).
     pub printer_link: crate::sdcp::LinkSettings,
+    /// The Camera window's print check.
+    pub camera_check: CheckSettings,
+}
+
+/// The print check's settings (in `settings.json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckSettings {
+    pub enabled: bool,
+    pub every_min: u32,
+    /// "" = an installed local vision model; else an Ollama name or "openrouter:..." id.
+    pub model: String,
+}
+
+impl Default for CheckSettings {
+    fn default() -> Self {
+        CheckSettings { enabled: false, every_min: 5, model: String::new() }
+    }
 }
 
 impl Default for Settings {
@@ -69,11 +87,12 @@ impl Default for Settings {
             fits: Default::default(),
             slicer: Default::default(),
             printer_link: Default::default(),
+            camera_check: Default::default(),
         }
     }
 }
 
-fn path() -> PathBuf {
+pub fn path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("tinkerrust")

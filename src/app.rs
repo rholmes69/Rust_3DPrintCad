@@ -20,6 +20,7 @@ mod routing_ui;
 mod plate_ui;
 mod print_ui;
 mod printer_ui;
+mod camera_ui;
 mod tools;
 mod voice_ui;
 
@@ -214,6 +215,7 @@ pub struct App {
     print: print_ui::PrintState,
     plate: plate_ui::PlateState,
     printer: printer_ui::PrinterState,
+    camera: camera_ui::CameraState,
     /// Named versions saved inside the design file.
     versions: Vec<io::Version>,
     lib: library_ui::LibState,
@@ -260,6 +262,7 @@ impl App {
             print: Default::default(),
             plate: Default::default(),
             printer: Default::default(),
+            camera: Default::default(),
             versions: Vec::new(),
             lib: Default::default(),
             mv: Default::default(),
@@ -280,7 +283,9 @@ impl App {
         app.plate.open = std::env::args().any(|a| a == "--plate");
         app.print.fit_open = std::env::args().any(|a| a == "--fit");
         app.printer.open = std::env::args().any(|a| a == "--printer");
-        app.plate.slice_on_start = std::env::args().any(|a| a == "--slice");
+        app.camera.open = std::env::args().any(|a| a == "--camera");
+        app.plate.print_on_start = std::env::args().any(|a| a == "--print-plate");
+        app.plate.slice_on_start = app.plate.print_on_start || std::env::args().any(|a| a == "--slice");
         if app.plate.slice_on_start {
             app.plate.open = true;
         }
@@ -1749,7 +1754,7 @@ impl App {
     fn toolbar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.add_space(3.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let has = !self.sel.is_empty();
                 let mut action = None;
                 if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo")).on_hover_text("Ctrl+Z").clicked() {
@@ -1817,8 +1822,11 @@ impl App {
                 if ui.selectable_label(self.plate.open, "Plate").on_hover_text("Lay the parts out on the printer's bed; copies, more plates, 3MF per plate, slicing").clicked() {
                     self.plate.open = !self.plate.open;
                 }
-                if ui.selectable_label(self.printer.open, "Printer").on_hover_text("The printer's live status on the local network").clicked() {
+                if ui.selectable_label(self.printer.open, "Printer").on_hover_text("The printer on the local network: live status; on a Centauri Carbon 2 also pause, resume, stop and print history").clicked() {
                     self.printer.open = !self.printer.open;
+                }
+                if ui.selectable_label(self.camera.open, "Camera").on_hover_text("The Centauri Carbon 2's chamber camera, snapshots and the optional print check").clicked() {
+                    self.camera.open = !self.camera.open;
                 }
                 ui.separator();
                 if ui
@@ -2459,6 +2467,7 @@ impl eframe::App for App {
         self.autosave_tick();
         self.poll_slicer(ctx);
         self.tick_printer(ctx);
+        self.tick_camera(ctx);
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
 
@@ -2485,6 +2494,7 @@ impl eframe::App for App {
         self.split_window(ctx);
         self.plate_window(ctx);
         self.printer_window(ctx);
+        self.camera_window(ctx);
         self.recovery_window(ctx);
         self.versions_window(ctx);
         self.save_to_library_window(ctx);

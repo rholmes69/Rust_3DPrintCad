@@ -471,6 +471,9 @@ pub enum Event {
     Connected { name: String, firmware: String, mainboard_id: String, kind: Kind },
     Status(Status),
     Problem(String),
+    /// The answer to a command the user sent: what it was, the printer's code (0 = done, -1 =
+    /// not sent) and a sentence for the window.
+    Reply { what: &'static str, code: i64, text: String },
 }
 
 /// The newest status from any link, for the Copilot and MCP.
@@ -494,6 +497,7 @@ pub struct Link {
     pub rx: mpsc::Receiver<Event>,
     /// The host, kind and access code it was started with (a change restarts it).
     pub started: (String, Kind, String),
+    cmd: mpsc::Sender<crate::cc2::Control>,
 }
 
 impl Link {
@@ -504,12 +508,26 @@ impl Link {
     pub fn start(l: &LinkSettings, wake: impl Fn() + Send + 'static) -> Link {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
+        let (cmd, cmd_rx) = mpsc::channel();
         let (l2, st) = (l.clone(), stop.clone());
         std::thread::Builder::new()
             .name("printer-link".into())
-            .spawn(move || run(l2, &st, &tx, &wake))
+            .spawn(move || run(l2, &st, &tx, &cmd_rx, &wake))
             .expect("could not start the printer thread");
-        Link { stop, rx, started: Link::key(l) }
+        Link { stop, rx, started: Link::key(l), cmd }
+    }
+
+    /// Sends a command the user clicked for (Carbon 2 only). A command that can't go out at once
+    /// is dropped and reported, never kept to be sent later.
+    pub fn send(&self, c: crate::cc2::Control) {
+        let _ = self.cmd.send(c);
+    }
+}
+
+/// Reports and drops commands that arrived while there was no connection to send them on.
+fn refuse_waiting(cmd: &mpsc::Receiver<crate::cc2::Control>, tx: &mpsc::Sender<Event>, why: &str) {
+    for c in cmd.try_iter() {
+        let _ = tx.send(Event::Reply { what: c.what(), code: -1, text: format!("Not sent: {why}.") });
     }
 }
 
@@ -530,16 +548,22 @@ fn identify(l: &LinkSettings) -> (Kind, String, String, Option<bool>) {
     (Kind::Carbon, if l.kind == Kind::Carbon { l.mainboard_id.clone() } else { String::new() }, l.name.clone(), None)
 }
 
-fn run(l: LinkSettings, stop: &AtomicBool, tx: &mpsc::Sender<Event>, wake: &dyn Fn()) {
+fn run(l: LinkSettings, stop: &AtomicBool, tx: &mpsc::Sender<Event>, cmd: &mpsc::Receiver<crate::cc2::Control>, wake: &dyn Fn()) {
     let (kind, id, name, lan_only) = identify(&l);
     if kind == Kind::Carbon2 {
         if tx.send(Event::Connected { name: name.clone(), firmware: String::new(), mainboard_id: id.clone(), kind }).is_err() {
             return;
         }
         wake();
-        return run_cc2(&l, &id, &name, lan_only, stop, tx, wake);
+        return run_cc2(&l, &id, &name, lan_only, stop, tx, cmd, wake);
     }
-    run_carbon(l.host.trim(), id, stop, tx, wake)
+    // the original Carbon stays read-only: its firmware is known to crash on unexpected commands
+    let tx2 = tx.clone();
+    let refuse = move || refuse_waiting(cmd, &tx2, "print commands work only with the Centauri Carbon 2");
+    run_carbon(l.host.trim(), id, stop, tx, &|| {
+        refuse();
+        wake();
+    })
 }
 
 fn wait(stop: &AtomicBool, d: Duration) -> bool {
@@ -553,16 +577,18 @@ fn wait(stop: &AtomicBool, d: Duration) -> bool {
     true
 }
 
-fn run_cc2(l: &LinkSettings, sn: &str, name: &str, lan_only: Option<bool>, stop: &AtomicBool, tx: &mpsc::Sender<Event>, wake: &dyn Fn()) {
+#[allow(clippy::too_many_arguments)]
+fn run_cc2(l: &LinkSettings, sn: &str, name: &str, lan_only: Option<bool>, stop: &AtomicBool, tx: &mpsc::Sender<Event>, cmd: &mpsc::Receiver<crate::cc2::Control>, wake: &dyn Fn()) {
     let host = l.host.trim();
     let mut backoff = Duration::from_secs(2);
     while !stop.load(Ordering::Relaxed) {
+        refuse_waiting(cmd, tx, "the printer is not connected");
         let problem = if sn.is_empty() {
             format!("no Centauri Carbon 2 answered at {host}; check the address, or use Find printers")
         } else if l.access_code.trim().is_empty() {
             "type the access code shown on the printer (Settings > Network > LAN Only Mode)".to_string()
         } else {
-            match session_cc2(host, sn, l.access_code.trim(), name, stop, tx, wake) {
+            match session_cc2(host, sn, l.access_code.trim(), name, stop, tx, cmd, wake) {
                 Ok(()) => return,
                 Err(e) if lan_only == Some(false) => format!("{e}. LAN Only mode is off on the printer: turn it on in Settings > Network"),
                 Err(e) => e,
@@ -571,6 +597,7 @@ fn run_cc2(l: &LinkSettings, sn: &str, name: &str, lan_only: Option<bool>, stop:
         if tx.send(Event::Problem(problem)).is_err() {
             return;
         }
+        refuse_waiting(cmd, tx, "the printer is not connected");
         wake();
         if !wait(stop, backoff) {
             return;
@@ -579,7 +606,8 @@ fn run_cc2(l: &LinkSettings, sn: &str, name: &str, lan_only: Option<bool>, stop:
     }
 }
 
-fn session_cc2(host: &str, sn: &str, code: &str, name: &str, stop: &AtomicBool, tx: &mpsc::Sender<Event>, wake: &dyn Fn()) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn session_cc2(host: &str, sn: &str, code: &str, name: &str, stop: &AtomicBool, tx: &mpsc::Sender<Event>, cmd: &mpsc::Receiver<crate::cc2::Control>, wake: &dyn Fn()) -> Result<(), String> {
     use crate::cc2::{Session, Update};
     let mut s = Session::open(host, sn, code)?;
     let mut name = name.to_string();
@@ -587,8 +615,12 @@ fn session_cc2(host: &str, sn: &str, code: &str, name: &str, stop: &AtomicBool, 
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
+        for c in cmd.try_iter() {
+            s.control(c)?;
+        }
         s.tick()?;
         let sent = match s.poll()? {
+            Update::Reply { what, code } => tx.send(Event::Reply { what, code, text: crate::cc2::reply_text(what, code) }),
             Update::Status(st) => {
                 set_latest(&st, &name);
                 tx.send(Event::Status(st))

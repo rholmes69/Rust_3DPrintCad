@@ -327,6 +327,36 @@ fn describe(agent: &ureq::Agent, host: &str, model: &str, images: &[String], req
     Ok(text)
 }
 
+/// Asks a vision model one question about one picture (base64 PNG). Returns the answer and, for
+/// a cloud model, what it cost (USD).
+pub fn ask_about_image(agent: &ureq::Agent, host: &str, model: &str, b64: &str, prompt: &str) -> Result<(String, Option<f64>), String> {
+    let images = [b64.to_string()];
+    let (text, cost) = if orr::is_remote(model) {
+        orr::take_usage();
+        let t = orr::complete(agent, model, &[orr::image_message(prompt, &images)], &orr::Opts { temperature: 0.1, json: false })?;
+        (t, Some(orr::take_usage().cost))
+    } else {
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt, "images": images}],
+            "stream": false,
+            "keep_alive": "10m",
+            "options": {"temperature": 0.1, "num_ctx": 4096}
+        });
+        let mut resp = agent.post(&format!("{host}/api/chat")).send_json(&body).map_err(|e| friendly_error(&e.to_string(), model))?;
+        let v: Value = resp.body_mut().read_json().map_err(|e| format!("bad response from {model}: {e}"))?;
+        if let Some(e) = v["error"].as_str() {
+            return Err(friendly_error(e, model));
+        }
+        (v["message"]["content"].as_str().unwrap_or("").to_string(), None)
+    };
+    let text = strip_think(&text);
+    if text.is_empty() {
+        return Err(format!("{model} returned an empty answer"));
+    }
+    Ok((text, cost))
+}
+
 const PLAN_PROMPT: &str = r##"You turn a description of a real object into a parts list for a 3D-printing CAD app.
 Output ONE JSON object: {"components":[{"name","shape","size":[x,y,z],"position":[x,y,z],"rotation":[0,0,0],"hole":false,"color":"#rrggbb","group":"..."}]}
 Units are millimetres. Z is up, the object stands on z = 0, X is right, -Y is the front. "size" is the bounding box

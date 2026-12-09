@@ -150,5 +150,26 @@ TinkerRust's shapes. Item 10 there (multi-colour with the CANVAS) is not built i
 > and the Centauri Carbon 2 over its local MQTT server (LAN Only mode and the access code from the
 > printer's screen). State, file, progress, layer, time left and temperatures; a status-bar badge;
 > a Windows notification when a print finishes, fails, stops or pauses. The Copilot answers "how's
-> my print?" from it, and the MCP server has `printer_status` (also `--printer-status`). Read-only
-> in this stage. Tested against pretend printers; not yet against the real one from TinkerRust.
+> my print?" from it, and the MCP server has `printer_status` (also `--printer-status`). Tested
+> against pretend printers; not yet against the real one from TinkerRust.
+
+## 8. Print on the Centauri Carbon 2, with history: done
+> **Print on printer...** in the Plate window (after slicing) shows a confirmation with the plate's
+> outline, time, filament, parts and the bed-level and timelapse options; nothing is sent until you
+> click **Print**. Then the G-code is uploaded over the LAN (port 80) and started over MQTT. The
+> Printer window gets **Pause**, **Resume** and **Stop** (Stop asks first) and a **Print history**
+> per design (`print_history.json` next to the settings) with times, filament and snapshots.
+> `--print-plate` slices plate 1 and opens the confirmation. Ported from FormForge; tested against a
+> pretend printer only.
+
+## 9. Chamber camera and print check: done
+> **Camera** (toolbar, or `--camera`): the Carbon 2's chamber camera (MJPEG on port 8080), a
+> **Snapshot** button that files the picture with the print history, and an optional print check:
+> every few minutes a vision model looks at a frame for spaghetti or a part come loose. A local
+> Ollama vision model is the default; a cloud model runs only if chosen, with its cost per check
+> shown and the Copilot's monthly cloud budget applied. A bad verdict warns you and offers Pause;
+> nothing is paused by itself. No vision model is installed on this PC yet (`qwen2.5vl:3b`, about
+> 3.2 GB, would do).
+
+## 10. Not planned here
+> FormForge's item 10 was left out of TinkerRust.
