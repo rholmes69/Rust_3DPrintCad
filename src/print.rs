@@ -3,7 +3,7 @@
 //! 3MF export with per-part colours.
 
 use crate::scene::Document;
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -14,20 +14,40 @@ pub struct Printer {
     pub name: &'static str,
     /// Build volume in mm (x, y, z); the bed is centred on the origin.
     pub bed: [f32; 3],
+    pub nozzle: f32,
+    /// Hardened-steel nozzle: carbon-fibre filaments are fine.
+    pub hardened: bool,
+    /// Enclosed build chamber: ABS, ASA and nylon print without warping.
+    pub enclosed: bool,
 }
 
+const fn pr(name: &'static str, bed: [f32; 3]) -> Printer {
+    Printer { name, bed, nozzle: 0.4, hardened: false, enclosed: false }
+}
+
+const fn centauri(name: &'static str) -> Printer {
+    Printer { name, bed: [256.0, 256.0, 256.0], nozzle: 0.4, hardened: true, enclosed: true }
+}
+
+/// The printer picked for new installs.
+pub const DEFAULT_PRINTER: &str = "Elegoo Centauri Carbon";
+
 pub const PRINTERS: &[Printer] = &[
-    Printer { name: "Bambu Lab X1 / P1S / P1P", bed: [256.0, 256.0, 256.0] },
-    Printer { name: "Bambu Lab A1", bed: [256.0, 256.0, 256.0] },
-    Printer { name: "Bambu Lab A1 mini", bed: [180.0, 180.0, 180.0] },
-    Printer { name: "Prusa MK4 / MK3S+", bed: [250.0, 210.0, 220.0] },
-    Printer { name: "Prusa MINI", bed: [180.0, 180.0, 180.0] },
-    Printer { name: "Prusa XL", bed: [360.0, 360.0, 360.0] },
-    Printer { name: "Creality Ender 3 / V2 / V3", bed: [220.0, 220.0, 250.0] },
-    Printer { name: "Creality K1", bed: [220.0, 220.0, 250.0] },
-    Printer { name: "Anycubic Kobra 2", bed: [220.0, 220.0, 250.0] },
-    Printer { name: "Elegoo Neptune 4", bed: [225.0, 225.0, 265.0] },
-    Printer { name: "Voron 2.4 (350)", bed: [350.0, 350.0, 340.0] },
+    centauri("Elegoo Centauri Carbon"),
+    centauri("Elegoo Centauri Carbon 2"),
+    centauri("Elegoo Centauri"),
+    centauri("Elegoo Centauri 2"),
+    pr("Bambu Lab X1 / P1S / P1P", [256.0, 256.0, 256.0]),
+    pr("Bambu Lab A1", [256.0, 256.0, 256.0]),
+    pr("Bambu Lab A1 mini", [180.0, 180.0, 180.0]),
+    pr("Prusa MK4 / MK3S+", [250.0, 210.0, 220.0]),
+    pr("Prusa MINI", [180.0, 180.0, 180.0]),
+    pr("Prusa XL", [360.0, 360.0, 360.0]),
+    pr("Creality Ender 3 / V2 / V3", [220.0, 220.0, 250.0]),
+    pr("Creality K1", [220.0, 220.0, 250.0]),
+    pr("Anycubic Kobra 2", [220.0, 220.0, 250.0]),
+    pr("Elegoo Neptune 4", [225.0, 225.0, 265.0]),
+    pr("Voron 2.4 (350)", [350.0, 350.0, 340.0]),
 ];
 
 pub fn printer(name: &str) -> Option<&'static Printer> {
@@ -55,6 +75,8 @@ pub type T3 = [Vec3; 3];
 /// One printable object in world space with a colour per triangle.
 #[derive(Clone)]
 pub struct Part {
+    /// The top-level shape it comes from (0 when made by hand).
+    pub id: u64,
     pub name: String,
     pub tris: Vec<T3>,
     pub colors: Vec<[f32; 3]>,
@@ -85,7 +107,7 @@ pub fn parts(doc: &Document) -> Vec<Part> {
         let m = s.matrix();
         let flip = m.determinant() < 0.0;
         let vc = s.uses_vertex_colors();
-        let mut p = Part { name: s.name.clone(), tris: Vec::with_capacity(mesh.tris.len()), colors: Vec::new() };
+        let mut p = Part { id: s.id, name: s.name.clone(), tris: Vec::with_capacity(mesh.tris.len()), colors: Vec::new() };
         for t in &mesh.tris {
             let mut q = t.v.map(|v| m.transform_point3(v.pos));
             if flip {
@@ -95,6 +117,155 @@ pub fn parts(doc: &Document) -> Vec<Part> {
             p.colors.push(if vc { t.color } else { s.color });
         }
         out.push(p);
+    }
+    out
+}
+
+// ------------------------------------------------------------------ plates
+
+/// Space between parts on a plate, and kept clear around the bed edge (mm).
+pub const PLATE_GAP: f32 = 5.0;
+pub const PLATE_MARGIN: f32 = 5.0;
+
+impl Part {
+    pub fn transform(&mut self, m: Mat4) {
+        for t in &mut self.tris {
+            for p in t.iter_mut() {
+                *p = m.transform_point3(*p);
+            }
+        }
+    }
+
+    /// Footprint on the bed (x, y from the front-left corner when laid out on a plate) and height.
+    pub fn footprint(&self) -> ([f32; 2], [f32; 2], f32) {
+        let (mn, mx) = self.bbox();
+        ([mn.x, mn.y], [mx.x, mx.y], mx.z - mn.z)
+    }
+}
+
+/// Turns a part lying on the bed about the vertical axis to the angle with the smallest
+/// footprint (a part drawn at an angle lies square instead of diagonally).
+pub fn square_up(p: &mut Part) {
+    let pts: Vec<(f32, f32)> = p.tris.iter().flatten().map(|v| (v.x, v.y)).collect();
+    if pts.is_empty() {
+        return;
+    }
+    let area = |a: f32| {
+        let (s, c) = a.sin_cos();
+        let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+        for &(x, y) in &pts {
+            let (u, v) = (x * c - y * s, x * s + y * c);
+            x0 = x0.min(u);
+            x1 = x1.max(u);
+            y0 = y0.min(v);
+            y1 = y1.max(v);
+        }
+        (x1 - x0) * (y1 - y0)
+    };
+    // 1 degree steps over a quarter turn; keep 0 unless another angle is clearly better
+    let best = (1..90).map(|d| (d as f32).to_radians()).fold((0.0f32, area(0.0)), |b, a| {
+        let v = area(a);
+        if v < b.1 * 0.999 { (a, v) } else { b }
+    });
+    if best.0 != 0.0 {
+        p.transform(Mat4::from_rotation_z(best.0));
+    }
+}
+
+/// Lays a part flat in the orientation needing the least support, squared up, long side along X
+/// (unless only the other way round fits), with its corner at the origin.
+pub fn lay_flat(p: &mut Part, bed: [f32; 3]) {
+    let q = auto_orient(&p.tris);
+    p.transform(Mat4::from_quat(q));
+    square_up(p);
+    let (w_max, d_max) = (bed[0] - 2.0 * PLATE_MARGIN, bed[1] - 2.0 * PLATE_MARGIN);
+    let (mn, mx) = p.bbox();
+    let (w, d) = (mx.x - mn.x, mx.y - mn.y);
+    if (d > w + 1e-3 && d <= w_max) || (w > w_max && d <= w_max && w <= d_max) {
+        p.transform(Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2));
+    }
+    let (mn, _) = p.bbox();
+    p.transform(Mat4::from_translation(-mn));
+}
+
+/// Lays every part flat, makes `copies` of each (by shape id, default 1) and packs them in rows
+/// onto as many plates as needed. Plate coordinates run from the bed's front-left corner (x right,
+/// y back). Returns the plates and the names of parts too big for an empty plate (left out).
+pub fn plates(list: Vec<Part>, copies: &HashMap<u64, u32>, bed: [f32; 3]) -> (Vec<Vec<Part>>, Vec<(u64, String)>) {
+    let (gap, margin) = (PLATE_GAP, PLATE_MARGIN);
+    let (w_max, d_max) = (bed[0] - 2.0 * margin, bed[1] - 2.0 * margin);
+    let mut items = vec![];
+    let mut too_big = vec![];
+    for mut p in list {
+        if p.tris.is_empty() {
+            continue;
+        }
+        lay_flat(&mut p, bed);
+        let (lo, hi, h) = p.footprint();
+        if hi[0] - lo[0] > w_max + 1e-3 || hi[1] - lo[1] > d_max + 1e-3 || h > bed[2] + 1e-3 {
+            too_big.push((p.id, p.name.clone()));
+            continue;
+        }
+        let n = copies.get(&p.id).copied().unwrap_or(1).clamp(1, 200);
+        for k in 0..n {
+            let mut c = p.clone();
+            if n > 1 {
+                c.name = format!("{} ({})", p.name, k + 1);
+            }
+            items.push(c);
+        }
+    }
+    let size = |p: &Part| {
+        let (lo, hi, _) = p.footprint();
+        (hi[0] - lo[0], hi[1] - lo[1])
+    };
+    items.sort_by(|a, b| size(b).1.total_cmp(&size(a).1).then(size(b).0.total_cmp(&size(a).0)));
+    let mut plates: Vec<Vec<Part>> = vec![];
+    let (mut cx, mut cy, mut row) = (margin, margin, 0.0f32);
+    for mut p in items {
+        let (w, d) = size(&p);
+        if plates.is_empty() {
+            plates.push(vec![]);
+        }
+        if cx > margin && cx + w > bed[0] - margin + 1e-3 {
+            cx = margin;
+            cy += row + gap;
+            row = 0.0;
+        }
+        if cy > margin && cy + d > bed[1] - margin + 1e-3 {
+            plates.push(vec![]);
+            cx = margin;
+            cy = margin;
+            row = 0.0;
+        }
+        let (lo, _, _) = p.footprint();
+        let z0 = p.bbox().0.z;
+        p.transform(Mat4::from_translation(Vec3::new(cx - lo[0], cy - lo[1], -z0)));
+        cx += w + gap;
+        row = row.max(d);
+        plates.last_mut().expect("a plate").push(p);
+    }
+    (plates, too_big)
+}
+
+/// Problems with a plate as laid out: parts past the edge of the bed and parts that overlap.
+pub fn plate_problems(plate: &[Part], bed: [f32; 3]) -> Vec<String> {
+    let mut out = vec![];
+    let feet: Vec<_> = plate.iter().map(|p| p.footprint()).collect();
+    for (p, (lo, hi, h)) in plate.iter().zip(&feet) {
+        let t = 0.01;
+        if lo[0] < -t || lo[1] < -t || hi[0] > bed[0] + t || hi[1] > bed[1] + t || *h > bed[2] + t {
+            out.push(format!("{} is off the bed", p.name));
+        }
+    }
+    for i in 0..plate.len() {
+        for j in i + 1..plate.len() {
+            let ((a0, a1, _), (b0, b1, _)) = (feet[i], feet[j]);
+            let t = 0.01;
+            if a0[0] < b1[0] - t && b0[0] < a1[0] - t && a0[1] < b1[1] - t && b0[1] < a1[1] - t {
+                out.push(format!("{} overlaps {}", plate[i].name, plate[j].name));
+            }
+        }
     }
     out
 }
@@ -475,7 +646,7 @@ pub fn zip_stored(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         central.extend_from_slice(&le32(data.len() as u32));
         central.extend_from_slice(&le32(data.len() as u32));
         central.extend_from_slice(&le16(n.len() as u16));
-        central.extend_from_slice(&[0; 12]); // extra, comment, disk, int attr
+        central.extend_from_slice(&[0; 8]); // extra, comment, disk, int attr
         central.extend_from_slice(&le32(0)); // ext attr
         central.extend_from_slice(&le32(off));
         central.extend_from_slice(n);
@@ -554,6 +725,14 @@ pub fn model_xml(parts: &[Part]) -> (String, usize) {
 }
 
 pub fn write_3mf(path: &Path, parts: &[Part]) -> Result<usize, String> {
+    let (zip, total) = three_mf_bytes(parts)?;
+    let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    f.write_all(&zip).map_err(|e| e.to_string())?;
+    Ok(total)
+}
+
+/// The 3MF file for the parts, and its number of triangles.
+pub fn three_mf_bytes(parts: &[Part]) -> Result<(Vec<u8>, usize), String> {
     let (model, total) = model_xml(parts);
     if total == 0 {
         return Err("nothing to export".into());
@@ -574,9 +753,7 @@ pub fn write_3mf(path: &Path, parts: &[Part]) -> Result<usize, String> {
         ("_rels/.rels", rels.as_bytes().to_vec()),
         ("3D/3dmodel.model", model.into_bytes()),
     ]);
-    let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    f.write_all(&zip).map_err(|e| e.to_string())?;
-    Ok(total)
+    Ok((zip, total))
 }
 
 #[cfg(test)]
@@ -592,6 +769,67 @@ mod tests {
             out.push([p(a), p(c), p(d)]);
         }
         out
+    }
+
+    fn boxpart(id: u64, size: Vec3) -> Part {
+        let tris: Vec<T3> = cube_tris(Vec3::ZERO, 1.0).into_iter().map(|t| t.map(|p| p * size)).collect();
+        Part { id, name: format!("b{id}"), colors: vec![[0.5; 3]; tris.len()], tris }
+    }
+
+    #[test]
+    fn plates_fill_the_centauri_bed_and_spill_onto_more_plates() {
+        let bed = printer("Elegoo Centauri Carbon").unwrap().bed;
+        // 78 mm squares: 3 per row with 5 mm gaps and margins, 3 rows per plate
+        let mut copies = HashMap::new();
+        copies.insert(1, 10);
+        let (p, big) = plates(vec![boxpart(1, Vec3::new(78.0, 78.0, 10.0)), boxpart(2, Vec3::new(300.0, 10.0, 10.0))], &copies, bed);
+        assert_eq!(big, vec![(2, "b2".to_string())]);
+        assert_eq!(p.len(), 2, "9 on the first plate, 1 on the second");
+        assert_eq!(p[0].len(), 9);
+        assert_eq!(p[1][0].name, "b1 (10)");
+        for plate in &p {
+            assert!(plate_problems(plate, bed).is_empty(), "{:?}", plate_problems(plate, bed));
+            for b in plate {
+                let (lo, _, _) = b.footprint();
+                assert!(lo[0] >= PLATE_MARGIN - 1e-3 && lo[1] >= PLATE_MARGIN - 1e-3);
+                assert!(b.bbox().0.z.abs() < 1e-3, "on the bed");
+            }
+        }
+        // a bar standing on end is laid down, and a bar at 30 degrees is squared up
+        let mut bar = boxpart(6, Vec3::new(100.0, 10.0, 5.0));
+        bar.transform(Mat4::from_rotation_z(0.5236));
+        let (p, _) = plates(vec![bar], &HashMap::new(), bed);
+        let (a, b, h) = p[0][0].footprint();
+        assert!((b[0] - a[0] - 100.0).abs() < 0.5 && (b[1] - a[1] - 10.0).abs() < 0.5 && (h - 5.0).abs() < 0.5, "{a:?} {b:?} {h}");
+        // moving one part onto another is reported
+        let mut two = plates(vec![boxpart(4, Vec3::new(20.0, 20.0, 5.0)), boxpart(5, Vec3::new(20.0, 20.0, 5.0))], &HashMap::new(), bed).0.remove(0);
+        let (a, _, _) = two[0].footprint();
+        let (b, _, _) = two[1].footprint();
+        two[1].transform(Mat4::from_translation(Vec3::new(a[0] - b[0] + 5.0, 0.0, 0.0)));
+        assert!(plate_problems(&two, bed).iter().any(|m| m.contains("overlaps")));
+        two[1].transform(Mat4::from_translation(Vec3::new(-100.0, 0.0, 0.0)));
+        assert!(plate_problems(&two, bed).iter().any(|m| m.contains("off the bed")));
+    }
+
+    #[test]
+    fn zip_directory_points_at_every_file() {
+        let z = zip_stored(&[("a.txt", b"hello".to_vec()), ("dir/b.xml", vec![7; 300])]);
+        let u16_at = |i: usize| u16::from_le_bytes([z[i], z[i + 1]]) as usize;
+        let u32_at = |i: usize| u32::from_le_bytes([z[i], z[i + 1], z[i + 2], z[i + 3]]) as usize;
+        let end = z.len() - 22;
+        assert_eq!(u32_at(end), 0x0605_4b50);
+        let (count, cd_len, cd_off) = (u16_at(end + 10), u32_at(end + 12), u32_at(end + 16));
+        assert_eq!(count, 2);
+        assert_eq!(cd_off + cd_len, end, "the directory ends where the end record starts");
+        let mut at = cd_off;
+        for name in ["a.txt", "dir/b.xml"] {
+            assert_eq!(u32_at(at), 0x0201_4b50);
+            let n = u16_at(at + 28);
+            assert_eq!(&z[at + 46..at + 46 + n], name.as_bytes());
+            assert_eq!(u32_at(u32_at(at + 42)), 0x0403_4b50, "points at the local header");
+            at += 46 + n;
+        }
+        assert_eq!(at, end);
     }
 
     #[test]

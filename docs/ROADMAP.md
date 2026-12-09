@@ -90,3 +90,31 @@ part.
 - A personal part library (save a group as a reusable component; drag it into any design).
 - Starter templates (keychain, phone stand, cable clip, box with lid).
 - One-click export of a share bundle: `.trd`, STL/3MF and a rendered PNG preview.
+
+---
+
+# Elegoo Centauri printer roadmap
+
+The same printer features as FormForge (`D:\Rust_Fusion360`, its `docs/ROADMAP.md`), built for
+TinkerRust's shapes. Item 10 there (multi-colour with the CANVAS) is not built in either app.
+
+## 1. Centauri printer and material presets: done
+> `print::PRINTERS` has the Elegoo Centauri, Centauri 2, Centauri Carbon and Centauri Carbon 2
+> (256 x 256 x 256 mm, 0.4 mm hardened nozzle, enclosed); new installs start on the Centauri Carbon.
+> **Print > Material** (`src/printer.rs`): PLA, PETG, ABS, ASA, TPU, PET-CF and PA-CF set the overhang
+> angle and the thinnest wall that Print > Check printability and Show overhangs use, with notes on
+> abrasive filaments (hardened nozzle) and warping ones (enclosure).
+
+## 2. Fit calibration coupon: done
+> File > New from template > **Fit calibration coupon**: M3 holes from 3.0 to 3.5 mm and 5 mm peg holes
+> with gaps from -0.1 to +0.4 mm, numbered 1-6, plus the peg. **Print > Fit calibration...** turns the
+> hole numbers you find into a hole offset, a press fit and a sliding fit, saved per printer and
+> material. New hinges, nuts and boxes with lids take their clearance from it, and **Use in this
+> design** updates the ones already placed.
+
+## 3. Plate layout: done
+> **Print > Plate layout...** (or `--plate`): the bed to scale, every visible part laid flat in its
+> least-support orientation, squared up and packed onto as many plates as needed, with copies,
+> dragging, 90° turns, off-bed and overlap warnings, and one 3MF per plate in bed coordinates.
+> `tinkerrust --export-plates <folder> <design.trd> [--copies N]` does it without a window.
+> Also fixed: the 3MF ZIP directory had 4 stray bytes per file, so strict readers rejected it.

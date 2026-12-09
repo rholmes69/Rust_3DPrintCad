@@ -16,6 +16,7 @@ pub const TEMPLATES: &[Template] = &[
     Template { name: "Cable clip", about: "Screw-down clip that holds a 10 mm cable", build: cable_clip },
     Template { name: "Box with lid", about: "Hollow box and a lid with a snug lip", build: lid_box },
     Template { name: "Gear pair", about: "20- and 10-tooth gears that mesh (2:1)", build: gear_pair },
+    Template { name: "Fit calibration coupon", about: "M3 screw holes and 5 mm peg holes at stepped clearances; enter the results under Print > Fit calibration", build: fit_coupon },
 ];
 
 fn prim(doc: &mut Document, kind: PrimKind, hole: bool, name: &str, size: [f32; 3], pos: [f32; 3], rot: [f32; 3], color: [f32; 3]) -> u64 {
@@ -105,6 +106,51 @@ fn gear_pair() -> Document {
     gen(&mut d, GenKind::Gear, &[20.0, 2.0, 6.0, 5.0], "Big gear", [0.0, 0.0, 0.0], 0.0);
     // centre distance = module * (20 + 10) / 2; turn half a tooth so the teeth interleave
     gen(&mut d, GenKind::Gear, &[10.0, 2.0, 6.0, 4.0], "Small gear", [30.0, 0.0, 0.0], 18.0);
+    d
+}
+
+/// A plate with a row of M3 screw holes (3.0-3.5 mm) and a row of 5 mm peg holes with gaps from
+/// -0.1 to +0.4 mm, numbered 1-6, and the 5 mm peg to try in them.
+fn fit_coupon() -> Document {
+    use crate::printer::{PEG_D, PEG_GAPS, SCREW_HOLES};
+    let mut d = Document::default();
+    let c = [0.20, 0.70, 0.30];
+    let mut ids = vec![prim(&mut d, PrimKind::Box, false, "Coupon", [78.0, 34.0, 4.0], [0.0, 0.0, 0.0], [0.0; 3], c)];
+    let x = |i: usize| -30.0 + 12.0 * i as f32;
+    let mut round_hole = |d: &mut Document, name: String, dia: f32, pos: [f32; 3]| {
+        let id = prim(d, PrimKind::Cylinder, true, &name, [dia, dia, 6.0], pos, [0.0; 3], c);
+        if let Some(s) = d.find_mut(id) {
+            // many sides, so the hole is its true diameter rather than a polygon inside it
+            s.kind = crate::scene::ShapeKind::Prim { kind: PrimKind::Cylinder, sides: 96, ratio: 0.0 };
+            s.invalidate();
+            s.ensure_mesh();
+        }
+        ids.push(id);
+    };
+    for (i, dia) in SCREW_HOLES.iter().enumerate() {
+        round_hole(&mut d, format!("M3 hole {} ({dia:.1} mm)", i + 1), *dia, [x(i), 9.0, -1.0]);
+    }
+    for (i, gap) in PEG_GAPS.iter().enumerate() {
+        round_hole(&mut d, format!("Peg hole {} ({:+.1} mm)", i + 1, gap), PEG_D + gap, [x(i), -7.0, -1.0]);
+    }
+    // raised hole numbers, part of the coupon so they print with it
+    for i in 0..6 {
+        let id = d.alloc_id();
+        if let Ok(mut t) = Shape::new_text(id, &(i + 1).to_string(), crate::outline::DEFAULT_FONT, 4.0, 0.6) {
+            t.name = format!("Label {}", i + 1);
+            t.pos = Vec3::new(x(i), 1.0, 4.0);
+            t.color = [0.95, 0.95, 0.95];
+            d.shapes.push(t);
+            ids.push(id);
+        }
+    }
+    group(&mut d, &ids, "Fit coupon");
+    let peg = prim(&mut d, PrimKind::Cylinder, false, "Peg (5 mm)", [PEG_D, PEG_D, 12.0], [50.0, 0.0, 0.0], [0.0; 3], c);
+    if let Some(s) = d.find_mut(peg) {
+        s.kind = crate::scene::ShapeKind::Prim { kind: PrimKind::Cylinder, sides: 96, ratio: 0.0 };
+        s.invalidate();
+        s.ensure_mesh();
+    }
     d
 }
 

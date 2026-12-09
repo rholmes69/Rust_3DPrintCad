@@ -13,6 +13,7 @@ mod openrouter;
 mod outline;
 mod primitives;
 mod print;
+mod printer;
 mod render;
 mod routing;
 mod scene;
@@ -22,7 +23,27 @@ mod voice;
 
 use eframe::egui;
 
+/// Commands that run without a window and print their result.
+fn run_cli(argv: &[String]) -> Option<Result<String, String>> {
+    if argv.iter().any(|a| a == "--export-plates") {
+        return Some(app::export_plates_cli(argv));
+    }
+    None
+}
+
 fn main() -> eframe::Result<()> {
+    let argv: Vec<String> = std::env::args().collect();
+    match run_cli(&argv) {
+        Some(Ok(msg)) => {
+            println!("{}", msg.trim_end());
+            std::process::exit(0);
+        }
+        Some(Err(e)) => {
+            eprintln!("tinkerrust: {e}");
+            std::process::exit(1);
+        }
+        None => {}
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([900.0, 600.0])
